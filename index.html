@@ -56,6 +56,9 @@
   .pick-box span { position:absolute; left:-3px; top:-30px; background:var(--accent); color:var(--accent-ink); font-weight:800; font-size:13px; padding:4px 8px; white-space:nowrap; }
   .pick-side { display:flex; flex-direction:column; gap:var(--s2); align-items:flex-start; }
   .pick-side p { margin:0; color:var(--sub); line-height:1.65; font-size:15px; }
+  .diag { width:100%; border-top:1px solid var(--line); }
+  .diag summary { min-height:48px; display:flex; align-items:center; color:var(--sub); font-size:14px; cursor:pointer; }
+  .diag pre { margin:8px 0 0; padding:var(--s2); border:1px solid var(--line); color:var(--text); font:12px/1.7 ui-monospace, Menlo, monospace; white-space:pre-wrap; word-break:break-all; }
   .row { display:flex; flex-wrap:wrap; gap:var(--s1); }
   @container (min-width: 760px) { .pick-wrap { grid-template-columns:360px 1fr; align-items:start; } }
 
@@ -162,6 +165,11 @@
           <button class="btn primary" id="btnStart" disabled>맞아요, 분석 시작</button>
           <button class="btn" id="btnRepick" disabled>직접 짚을게요</button>
         </div>
+        <details class="diag">
+          <summary>안 될 때 알려 줄 정보</summary>
+          <p>선수를 계속 못 찾으면 이 칸을 화면 사진으로 찍어 보내 주세요. 영상 그림은 들어 있지 않고 숫자만 있어요.</p>
+          <pre id="diagText"></pre>
+        </details>
       </div>
     </div>
   </section>

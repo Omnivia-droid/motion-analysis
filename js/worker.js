@@ -2,13 +2,15 @@
 // 입력 만들기와 출력 풀기는 rtmlib(Apache-2.0)의 RTMPose·YOLOX 처리를 그대로 옮겼다.
 // 영상 그림은 이 일꾼 안에서만 쓰고 밖으로 보내지 않는다.
 
+import { checkData, sample, maxDiff, TOL } from './gpucheck.js';
+
 const BASE = new URL('../', import.meta.url);
 const IN_W = 192, IN_H = 256;                       // RTMPose 입력
 const MEAN = [123.675, 116.28, 103.53], STD = [58.395, 57.12, 57.375]; // rtmlib는 BGR 순서 그대로 여기에 맞춘다
 const DET = 416;                                    // YOLOX tiny 입력
 const GOOD = 0.3;                                   // 이 점수 넘는 점만 따라가기에 쓴다
 
-let ort = null, pose = null, det = null, epName = '', track = null;
+let ort = null, pose = null, det = null, epName = '', track = null, gpuCheck = null;
 const canvas = new OffscreenCanvas(16, 16);
 const cctx = canvas.getContext('2d', { willReadFrequently: true });
 
@@ -18,6 +20,7 @@ async function init(want) {
   if (want !== 'wasm' && self.navigator && navigator.gpu) {
     try { useGpu = !!(await navigator.gpu.requestAdapter()); } catch (e) { useGpu = false; }
   }
+  if (want === 'test-fallback' && !useGpu) throw new Error('이 기기에서는 WebGPU를 쓸 수 없음');
   if (want === 'webgpu' && !useGpu) throw new Error('이 기기에서는 WebGPU를 쓸 수 없음');
   ort = await import(new URL(useGpu ? 'vendor/ort.webgpu.min.mjs' : 'vendor/ort.wasm.min.mjs', BASE));
   ort.env.wasm.wasmPaths = new URL('vendor/', BASE).href;
@@ -26,11 +29,35 @@ async function init(want) {
   ort.env.logLevel = 'error';
   const load = async (name) => new Uint8Array(await (await fetch(new URL('models/' + name, BASE))).arrayBuffer());
   const [pm, dm] = await Promise.all([load('rtmpose-m-halpe26.onnx'), load('yolox-tiny.onnx')]);
-  const opts = { executionProviders: [useGpu ? 'webgpu' : 'wasm'], graphOptimizationLevel: 'all', logSeverityLevel: 3 };
-  pose = await ort.InferenceSession.create(pm, opts);
-  det = await ort.InferenceSession.create(dm, { executionProviders: ['wasm'], graphOptimizationLevel: 'all', logSeverityLevel: 3 });
+  const mk = (bytes, ep) => ort.InferenceSession.create(bytes, { executionProviders: [ep], graphOptimizationLevel: 'all', logSeverityLevel: 3 });
+  if (useGpu) {
+    // 폰 그래픽 칩에 따라 WebGPU가 틀린 숫자를 내는 일이 있다. 정해진 입력을 넣어 기준 답과 맞는지 보고, 틀리거나 못 돌리면 기본 계산으로 바꾼다.
+    try {
+      pose = await mk(pm, 'webgpu');
+      const r = await pose.run({ input: new ort.Tensor('float32', checkData(), [1, 3, IN_H, IN_W]) });
+      const d = maxDiff(sample(r));
+      gpuCheck = { diff: d, ok: d <= TOL };
+      if (want === 'test-fallback') gpuCheck = { diff: 9, ok: false, forced: true };   // 시험용: 틀린 것으로 치고 바꾸는 길을 돌려 본다
+      if (!gpuCheck.ok) throw new Error('기준 답과 다름');
+    } catch (e) {
+      gpuCheck = { ...(gpuCheck || {}), ok: false, why: String(e && e.message || e).slice(0, 120) };
+      try { if (pose) await pose.release(); } catch (e2) { /* 그냥 둔다 */ }
+      pose = null; useGpu = false;
+    }
+  }
+  if (!pose) pose = await mk(pm, 'wasm');
+  det = await mk(dm, 'wasm');
   epName = useGpu ? 'webgpu' : 'wasm';
-  return { ep: epName, ms: performance.now() - t0 };
+  return { ep: epName, ms: performance.now() - t0, gpuCheck };
+}
+
+// 분석 도중에 그래픽 계산이 멈추면(폰에서 그래픽 장치를 잃는 일이 있다) 기본 계산으로 바꿔 한 번 더 한다
+async function poseToWasm() {
+  const bytes = new Uint8Array(await (await fetch(new URL('models/rtmpose-m-halpe26.onnx', BASE))).arrayBuffer());
+  try { await pose.release(); } catch (e) { /* 그냥 둔다 */ }
+  pose = await ort.InferenceSession.create(bytes, { executionProviders: ['wasm'], graphOptimizationLevel: 'all', logSeverityLevel: 3 });
+  epName = 'wasm';
+  self.postMessage({ type: 'ep', ep: epName });
 }
 
 // ImageBitmap과 VideoFrame 둘 다 받는다
@@ -78,7 +105,9 @@ function poseInput(bmp, box) {
 
 async function runPose(bmp, box) {
   const inp = poseInput(bmp, box);
-  const res = await pose.run({ input: inp.tensor });
+  let res;
+  try { res = await pose.run({ input: inp.tensor }); }
+  catch (e) { if (epName !== 'webgpu') throw e; await poseToWasm(); res = await pose.run({ input: inp.tensor }); }
   const sx = res.simcc_x.data, sy = res.simcc_y.data;
   const K = res.simcc_x.dims[1], Wx = res.simcc_x.dims[2], Wy = res.simcc_y.dims[2];
   const kp = new Float32Array(K * 2), sc = new Float32Array(K);
@@ -105,6 +134,22 @@ function nextBox(kp, sc, W, H, margin) {
 }
 
 // ── 사람 찾기 (YOLOX tiny, NMS가 모델 안에 들어 있음) ──
+// 화면이 본 첫 장면과 일꾼이 받은 그림이 같은지 보는 지문: 가로 6 × 세로 8 칸의 평균 밝기
+function gridFp(bmp) {
+  const gw = 48, gh = 64;
+  canvas.width = gw; canvas.height = gh;
+  cctx.imageSmoothingQuality = 'medium';
+  cctx.drawImage(bmp, 0, 0, gw, gh);
+  const px = cctx.getImageData(0, 0, gw, gh).data, out = [];
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 6; c++) {
+    let s = 0;
+    for (let y = r * 8; y < r * 8 + 8; y++) for (let x = c * 8; x < c * 8 + 8; x++) { const i = (y * gw + x) * 4; s += 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2]; }
+    out.push(s / 64);
+  }
+  return out;
+}
+const fpDiff = (a, b) => a.reduce((s, v, i) => s + Math.abs(v - b[i]), 0) / a.length;
+
 async function detect(bmp) {
   const [W, H] = sizeOf(bmp), ratio = Math.min(DET / H, DET / W);
   const rw = Math.floor(W * ratio), rh = Math.floor(H * ratio);
@@ -115,19 +160,21 @@ async function detect(bmp) {
   const px = cctx.getImageData(0, 0, DET, DET).data, plane = DET * DET, out = new Float32Array(3 * plane);
   for (let i = 0; i < plane; i++) { out[i] = px[i * 4 + 2]; out[plane + i] = px[i * 4 + 1]; out[2 * plane + i] = px[i * 4]; } // BGR, 0~255 그대로
   const res = await det.run({ input: new ort.Tensor('float32', out, [1, 3, DET, DET]) });
-  const d = res.dets.data, n = res.dets.dims[1], boxes = [];
+  const d = res.dets.data, n = res.dets.dims[1], boxes = [], top = [];
   for (let i = 0; i < n; i++) {
     const s = d[i * 5 + 4];
+    top.push(s);
     if (s > 0.3) boxes.push([d[i * 5] / ratio, d[i * 5 + 1] / ratio, d[i * 5 + 2] / ratio, d[i * 5 + 3] / ratio, s]);
   }
-  return boxes;
+  top.sort((a, b) => b - a);
+  return { boxes, top: top.slice(0, 5).map((v) => +v.toFixed(2)) };
 }
 
 // ── 직접 짚기: 누른 점을 가운데로 크기가 다른 후보 상자를 시험해 점수가 가장 높은 것을 고른다 ──
 const body17 = (sc) => { let s = 0; for (let j = 0; j < 17; j++) s += sc[j]; return s / 17; };
 async function probe(bmp, tx, ty) {
   const [W, H] = sizeOf(bmp), tries = [];
-  for (const f of [0.12, 0.2, 0.35, 0.6]) {
+  for (const f of [0.06, 0.09, 0.12, 0.2, 0.35, 0.6]) {   // 선수 키가 화면 높이의 몇 분의 몇쯤일지 — 멀리서 찍은 작은 선수까지
     const bh = f * H, bw = bh * 0.45;
     const box = [tx - bw / 2, ty - bh / 2, tx + bw / 2, ty + bh / 2];
     const r = await runPose(bmp, box);
@@ -145,7 +192,9 @@ async function probe(bmp, tx, ty) {
     box = nb;
   }
   const mean = body17(best.sc), good = best.sc.reduce((a, v) => a + (v > GOOD ? 1 : 0), 0);
-  return { found: mean >= 0.4 && good >= 8, box, kp: best.kp, sc: best.sc, mean, good, tries: log };
+  // 점수가 낮아도 상자는 돌려준다. 맞는지는 화면에서 사람이 보고 정한다(weak)
+  const sure = mean >= 0.4 && good >= 8;
+  return { found: true, weak: !sure, box, kp: best.kp, sc: best.sc, mean, good, tries: log };
 }
 
 // ── 따라가기 ──
@@ -162,9 +211,10 @@ async function handle(m) {
     self.postMessage({ type: 'ready', ...r });
   } else if (m.type === 'detect') {
     const t0 = performance.now();
-    const boxes = await detect(m.bitmap);
+    const inputDiff = m.fp ? fpDiff(gridFp(m.bitmap), m.fp) : null;
+    const { boxes, top } = await detect(m.bitmap);
     m.bitmap.close();
-    self.postMessage({ type: 'detected', boxes, ms: performance.now() - t0 });
+    self.postMessage({ type: 'detected', boxes, top, inputDiff, ms: performance.now() - t0 });
   } else if (m.type === 'probe') {
     const t0 = performance.now();
     const r = await probe(m.bitmap, m.x, m.y);

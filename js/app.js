@@ -1,6 +1,6 @@
 // 움직임 분석 — 지도자용. 화면 ① 영상 올리기 → ② 선수 짚기 → 분석 중 → ③ 보기(시안 B).
 // 영상은 이 기기 안에서만 쓴다. 이 파일은 같은 주소의 정적 파일 말고는 어디에도 요청하지 않는다.
-import { openVideo, probeTiming, makeSeeker, fitEnd, frameBitmap } from './video.js';
+import { openVideo, probeTiming, makeSeeker, fitEnd, frameBitmap, setFrameMode, getFrameMode, frameSource } from './video.js';
 
 const $ = (id) => document.getElementById(id);
 const app = $('app'), cv = $('cv'), ctx = cv.getContext('2d');
@@ -17,6 +17,7 @@ worker.onmessage = (e) => {
   const m = e.data;
   if (m.type === 'ready') { workerInfo = m; worker._ready(m); }
   else if (m.type === 'frame') onFrame(m);
+  else if (m.type === 'ep') { if (workerInfo) workerInfo.ep = m.ep; diag.switched = true; }
   else if (m.type === 'error') {
     workerErr = m.message;
     const key = { detect: 'detected', probe: 'probed' }[m.where];
@@ -27,6 +28,21 @@ worker.onmessage = (e) => {
 };
 worker.onerror = (e) => { workerErr = e.message; worker._ready(null); };
 worker.postMessage({ type: 'init', ep: params.get('ep') || 'auto' });
+
+// ── 안 될 때 알려 줄 정보(선수 짚기 화면 아래에 접어 둔다). 영상 그림은 들어가지 않고 숫자만 ──
+const diag = { inputDiff: null, top: null, tries: null, switched: false };
+if (params.get('fm')) setFrameMode(+params.get('fm') || 0);   // 시험용: 장면 그림 뜨는 방식을 정해 놓고 연다
+function showDiag() {
+  const w = workerInfo || {}, g = w.gpuCheck, L = [];
+  L.push('계산: ' + (w.ep === 'webgpu' ? '그래픽(WebGPU)' : w.ep === 'wasm' ? '기본(wasm)' : '준비 안 됨') + (g ? ' · 자가 시험 ' + (g.ok ? '통과' : '실패 → 기본으로 바꿈') + (g.diff != null ? ' (' + (+g.diff).toPrecision(2) + ')' : '') + (g.why ? ' ' + g.why : '') : '') + (diag.switched ? ' · 도중에 기본으로 바꿈' : ''));
+  L.push('장면 그림: 방식 ' + getFrameMode() + (getFrameMode() === 0 ? '(' + frameSource() + ')' : '') + (diag.inputDiff != null ? ' · 화면과 차이 ' + diag.inputDiff.toFixed(1) : ''));
+  if (diag.top) L.push('자동 찾기 점수: ' + (diag.top.length ? diag.top.join(', ') : '없음'));
+  if (diag.tries) L.push('직접 짚기: ' + diag.tries.map((t) => t.frac + '→' + t.mean + '(' + t.good + ')').join(' '));
+  if (st.vw) L.push('영상: ' + st.vw + '×' + st.vh + ' · 1초에 ' + (+st.fps).toFixed(2) + '장 · ' + st.n + '장');
+  if (workerErr) L.push('오류: ' + String(workerErr).slice(0, 160));
+  L.push('브라우저: ' + navigator.userAgent.replace(/Mozilla\/5\.0 |\(KHTML, like Gecko\) /g, '').slice(0, 150));
+  $('diagText').textContent = L.join('\n');
+}
 
 // ── 상태 ──
 const st = {
@@ -94,13 +110,15 @@ function setPick(kind, extra) {
     none: ['선수를 눌러 주세요', '첫 장면에서 선수를 자동으로 찾지 못했어요. 화면에서 분석할 선수의 몸통을 한 번 눌러 주세요.', '', false, false],
     tap: ['선수를 눌러 주세요', '왼쪽 첫 장면에서 분석할 선수의 몸통을 한 번 눌러 주세요.', '잘못 눌렀으면 다시 누르면 돼요.', false, true],
     busy: ['누른 곳에서 선수를 찾고 있어요', '잠시만 기다려 주세요.', '', false, false],
+    weak: ['이 상자가 선수에 맞나요?', '선수가 작거나 가려져 있어서 확실하지 않아요. 상자가 선수 몸에 맞으면 분석을 시작하고, 아니면 선수를 다시 눌러 주세요.', '', true, true],
     picked: ['이 선수로 할까요?', '누른 자리에서 찾은 선수예요. 맞으면 이 선수를 끝까지 따라가며 분석해요.', '아니면 선수를 다시 눌러 주세요.', true, true],
     miss: ['여기서는 선수를 찾지 못했어요', '선수의 몸통 가운데를 다시 한 번 눌러 주세요.', '선수가 너무 작거나 가려져 있으면 찾기 어려울 수 있어요.', false, true],
     fail: ['분석 도구를 불러오지 못했어요', '이 페이지를 새로 고친 뒤 다시 해 주세요. 계속 안 되면 다른 브라우저(크롬·사파리)로 열어 주세요.', '', false, false],
   }[kind];
   $('pickTitle').textContent = T[0]; $('pickMsg').textContent = T[1]; $('pickMsg2').textContent = T[2];
   $('btnStart').disabled = !T[3]; $('btnRepick').disabled = !T[4];
-  tapMode = kind === 'none' || kind === 'tap' || kind === 'picked' || kind === 'miss';
+  tapMode = kind === 'none' || kind === 'tap' || kind === 'picked' || kind === 'miss' || kind === 'weak';
+  showDiag();
   $('pickImg').classList.toggle('tap', tapMode);
   if (kind === 'wait' || kind === 'none' || kind === 'tap' || kind === 'miss' || kind === 'fail') { pickBox.style.display = 'none'; }
   if (kind === 'tap') { pickBox.style.display = 'none'; }
@@ -122,6 +140,18 @@ function showBox(b) {
   pickBox.style.width = ((b[2] - b[0]) / st.vw * 100) + '%'; pickBox.style.height = ((b[3] - b[1]) / st.vh * 100) + '%';
 }
 
+function gridFp(c) {
+  const t = document.createElement('canvas'); t.width = 48; t.height = 64;
+  const x = t.getContext('2d', { willReadFrequently: true }); x.imageSmoothingQuality = 'medium'; x.drawImage(c, 0, 0, 48, 64);
+  const px = x.getImageData(0, 0, 48, 64).data, out = [];
+  for (let r = 0; r < 8; r++) for (let q = 0; q < 6; q++) {
+    let s = 0;
+    for (let y = r * 8; y < r * 8 + 8; y++) for (let xx = q * 8; xx < q * 8 + 8; xx++) { const i = (y * 48 + xx) * 4; s += 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2]; }
+    out.push(s / 64);
+  }
+  return out;
+}
+
 async function showFirstFrame() {
   const v = st.vid.video;
   await st.seeker.seek(0);
@@ -131,10 +161,18 @@ async function showFirstFrame() {
   drawPick(null);
   const r = await workerReady;
   if (!r) return setPick('fail');
-  const bmp = await frameBitmap(v);
-  worker.postMessage({ type: 'detect', bitmap: bmp }, [bmp]);
+  // 화면에 보이는 첫 장면과 일꾼이 받은 그림이 같은지 지문으로 확인하고, 다르면 그림 뜨는 방식을 바꿔 다시 한다
+  const fp = gridFp(firstCanvas);
   let d;
-  try { d = await expect('detected'); } catch (e) { return setPick('fail'); }
+  for (;;) {
+    const bmp = await frameBitmap(v);
+    const sendFp = params.get('fptest') && getFrameMode() < 2 ? fp.map((x) => 255 - x) : fp;   // fptest: 시험용 — 그림이 틀린 것으로 치고 방식을 바꾸는 길을 돌려 본다
+    worker.postMessage({ type: 'detect', bitmap: bmp, fp: sendFp }, [bmp]);
+    try { d = await expect('detected'); } catch (e) { return setPick('fail'); }
+    diag.inputDiff = d.inputDiff; diag.top = d.top;
+    if (!(d.inputDiff > 12) || getFrameMode() >= 2) break;
+    setFrameMode(getFrameMode() + 1);
+  }
   st.detect = d;
   if (!d.boxes.length) return setPick('none');
   const area = (b) => (b[2] - b[0]) * (b[3] - b[1]);
@@ -157,11 +195,11 @@ $('pickImg').addEventListener('click', async (e) => {
   try { p = await expect('probed'); } catch (err) { pickBusy = false; return setPick('fail'); }
   pickBusy = false;
   if (tok !== pickToken) return;
-  st.probe = p;
+  st.probe = p; diag.tries = p.tries;
   if (!p.found) { drawPick(null); st.box = null; return setPick('miss'); }
   st.box = p.box;
   drawPick(p.kp, p.sc); showBox(p.box);
-  setPick('picked');
+  setPick(p.weak ? 'weak' : 'picked');
 });
 $('btnStart').onclick = () => { if (st.box) analyze(); };
 

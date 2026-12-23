@@ -185,15 +185,22 @@ function testVideoFrame(v) {
 }
 
 // 지금 화면에 있는 장면을 일꾼에게 넘길 그림으로 만든다. VideoFrame은 복사 없이 넘어가서 빠르다(못 믿는 브라우저는 ImageBitmap).
+// 장면 그림을 뜨는 방식. 0: 기기에 맞는 가장 빠른 길(VideoFrame 또는 ImageBitmap) · 1: ImageBitmap만 · 2: 화면에 그리듯 캔버스에 한 번 그린 뒤 뜬다(가장 느리지만 화면에 보이는 그림과 같다)
+let frameMode = 0, copyCanvas = null;
+export function setFrameMode(n) { frameMode = n; }
+export function getFrameMode() { return frameMode; }
 export async function frameBitmap(v) {
-  if (videoFrameOk === null) videoFrameOk = testVideoFrame(v);
-  if (videoFrameOk) {
-    try { return new VideoFrame(v); } catch (e) { /* 아래로 */ }
+  if (frameMode === 0) {
+    if (videoFrameOk === null) videoFrameOk = testVideoFrame(v);
+    if (videoFrameOk) {
+      try { return new VideoFrame(v); } catch (e) { /* 아래로 */ }
+    }
   }
-  try { return await createImageBitmap(v); }
-  catch (e) {
-    const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
-    c.getContext('2d').drawImage(v, 0, 0);
-    return createImageBitmap(c);
+  if (frameMode <= 1) {
+    try { return await createImageBitmap(v); } catch (e) { /* 아래로 */ }
   }
+  if (!copyCanvas) copyCanvas = document.createElement('canvas');
+  if (copyCanvas.width !== v.videoWidth || copyCanvas.height !== v.videoHeight) { copyCanvas.width = v.videoWidth; copyCanvas.height = v.videoHeight; }
+  copyCanvas.getContext('2d').drawImage(v, 0, 0);
+  return createImageBitmap(copyCanvas);
 }
