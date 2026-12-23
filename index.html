@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>움직임 분석 — 지도자용</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg:#140C09; --surface:#1D1411; --raised:#2A1E19; --line:#4A382A;
+    --text:#FCFCFC; --sub:#A8A8A8; --accent:#F07018; --accent-ink:#140C09;
+    --s1:8px; --s2:16px; --s3:24px;
+  }
+  * { box-sizing:border-box; }
+  html, body { margin:0; background:var(--bg); color:var(--text); font-family:Pretendard,-apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif; }
+  button { font:inherit; color:inherit; cursor:pointer; }
+  button:focus-visible, input:focus-visible, [tabindex]:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+
+  .device { margin:0 auto; background:var(--bg); container-type:inline-size; min-height:100vh; }
+
+  .app { padding:var(--s2); display:flex; flex-direction:column; gap:var(--s3); }
+  .top { display:flex; align-items:center; gap:var(--s2); border-bottom:1px solid var(--line); padding-bottom:var(--s2); }
+  .top img { width:44px; height:44px; object-fit:contain; flex:none; }
+  .top h1 { font-size:20px; font-weight:800; margin:0; }
+  .top .meta { color:var(--sub); font-size:14px; margin-top:2px; }
+  .top .meta:empty { display:none; }
+  .top .spacer { flex:1; }
+  .btn { min-height:48px; padding:0 var(--s2); background:transparent; border:1px solid var(--line); font-weight:700; white-space:nowrap; flex:none; }
+  .btn:hover { border-color:var(--text); }
+  .btn.primary { background:var(--accent); border-color:var(--accent); color:var(--accent-ink); }
+  .btn.primary:hover { filter:brightness(1.08); }
+  .btn:disabled { opacity:.4; cursor:default; }
+  .btn:disabled:hover { border-color:var(--line); filter:none; }
+
+  .screen { display:none; }
+  .app[data-screen="start"] .screen.start, .app[data-screen="pick"] .screen.pick, .app[data-screen="run"] .screen.run { display:flex; flex-direction:column; gap:var(--s3); }
+  .app[data-screen="view"] .screen.view { display:grid; gap:var(--s3); }
+
+  /* 처음 화면 */
+  .drop { border:1px dashed var(--line); padding:var(--s3); display:flex; flex-direction:column; gap:var(--s2); align-items:flex-start; background:var(--surface); }
+  .drop h2, .panel h2, .pick h2 { font-size:18px; font-weight:800; margin:0; }
+  .drop .note { margin:0; color:var(--sub); font-size:14px; }
+  .err { margin:0; color:var(--text); font-size:15px; line-height:1.6; border-left:3px solid var(--accent); padding-left:var(--s1); }
+  .err:empty { display:none; }
+  .tips { margin:0; padding-left:20px; color:var(--sub); font-size:15px; line-height:1.7; }
+  .tips b { color:var(--text); font-weight:700; }
+  #file { position:absolute; width:1px; height:1px; opacity:0; pointer-events:none; }
+
+  /* 선수 짚기 */
+  .pick-wrap { display:grid; gap:var(--s3); }
+  .pick-img { position:relative; width:100%; max-width:360px; }
+  .pick-img canvas { width:100%; height:auto; display:block; }
+  .pick-img.tap { cursor:crosshair; }
+  .pick-box { position:absolute; border:3px solid var(--accent); pointer-events:none; }
+  .pick-box span { position:absolute; left:-3px; top:-30px; background:var(--accent); color:var(--accent-ink); font-weight:800; font-size:13px; padding:4px 8px; white-space:nowrap; }
+  .pick-side { display:flex; flex-direction:column; gap:var(--s2); align-items:flex-start; }
+  .pick-side p { margin:0; color:var(--sub); line-height:1.65; font-size:15px; }
+  .row { display:flex; flex-wrap:wrap; gap:var(--s1); }
+  @container (min-width: 760px) { .pick-wrap { grid-template-columns:360px 1fr; align-items:start; } }
+
+  /* 분석 중 */
+  .run-box { background:var(--surface); border:1px solid var(--line); padding:var(--s3); display:flex; flex-direction:column; gap:var(--s2); align-items:flex-start; }
+  .run-box h2 { font-size:18px; font-weight:800; margin:0; }
+  .run-box p { margin:0; color:var(--sub); font-size:15px; line-height:1.6; }
+  .run-count { font-size:32px; font-weight:800; font-variant-numeric:tabular-nums; color:var(--text); }
+  .run-count small { font-size:15px; font-weight:600; color:var(--sub); margin-left:6px; }
+  .bar { width:100%; height:8px; background:var(--line); }
+  .bar i { display:block; height:100%; width:0; background:var(--accent); }
+
+  /* 보기 화면 */
+  .stage { position:relative; background:#000; border:1px solid var(--line); }
+  .stage canvas { display:block; width:100%; height:auto; aspect-ratio:1/1; touch-action:none; }
+
+  .transport { display:grid; grid-template-columns:auto auto auto 1fr; gap:var(--s1); align-items:center; }
+  .transport .btn { padding:0 12px; white-space:nowrap; }
+  .transport input[type=range] { grid-column:1 / -1; width:100%; height:48px; accent-color:var(--accent); margin:0; }
+  .readout { font-variant-numeric:tabular-nums; text-align:right; font-size:15px; font-weight:700; }
+  .readout small { display:block; color:var(--sub); font-weight:500; font-size:13px; }
+  .speed { grid-column:1 / -1; display:flex; gap:var(--s1); align-items:center; color:var(--sub); font-size:14px; flex-wrap:wrap; }
+  .chip { min-height:48px; padding:0 12px; background:transparent; border:1px solid var(--line); font-size:14px; font-weight:700; }
+  .chip[aria-pressed="true"] { background:var(--accent); border-color:var(--accent); color:var(--accent-ink); }
+
+  .panel { background:var(--surface); border:1px solid var(--line); padding:var(--s2); display:flex; flex-direction:column; gap:var(--s2); min-width:0; }
+  .panel .hint { color:var(--sub); font-size:13px; margin:0; line-height:1.6; }
+  .legend { display:flex; flex-wrap:wrap; gap:var(--s2); font-size:13px; color:var(--sub); align-items:center; }
+  .legend i { display:inline-block; width:28px; height:0; border-top:3px solid var(--accent); vertical-align:middle; margin-right:6px; }
+  .legend i.r { border-top:3px dashed var(--text); }
+  .legend i.g { border-top:6px solid #6b5a4f; }
+
+  table.angles { width:100%; border-collapse:collapse; font-size:16px; }
+  table.angles th { text-align:right; color:var(--sub); font-weight:600; font-size:13px; padding:0 8px 8px; }
+  table.angles th:first-child { text-align:left; }
+  table.angles td { padding:0 8px; height:48px; border-top:1px solid var(--line); text-align:right; font-variant-numeric:tabular-nums; font-weight:700; }
+  table.angles td:first-child { text-align:left; font-weight:700; }
+  table.angles tr[role=button] { cursor:pointer; }
+  table.angles tr[aria-pressed="true"] td { background:var(--raised); }
+  table.angles tr[aria-pressed="true"] td:first-child { color:var(--accent); }
+  .guess { color:var(--sub); font-weight:600; }
+  .guess::after { content:"추측"; font-size:11px; border:1px solid var(--line); padding:1px 4px; margin-left:6px; color:var(--sub); font-weight:600; }
+
+  .now { display:flex; gap:var(--s3); font-variant-numeric:tabular-nums; align-items:baseline; flex-wrap:wrap; }
+  .now div { font-size:14px; color:var(--sub); }
+  .now b { font-size:32px; font-weight:800; color:var(--text); margin-left:6px; }
+  .now .l b { color:var(--accent); }
+
+  svg.chart { width:100%; height:180px; display:block; background:var(--bg); border:1px solid var(--line); cursor:crosshair; touch-action:none; }
+  .col { display:flex; flex-direction:column; gap:var(--s2); min-width:0; }
+
+  /* 넓은 화면 */
+  @container (min-width: 900px) {
+    .app { padding:var(--s3); }
+    .stage { width:100%; max-width:calc(100vh - 364px); min-width:320px; }
+    .app[data-screen="view"] .screen.view { grid-template-columns:minmax(0, 11fr) minmax(0, 9fr); align-items:start; }
+  }
+</style>
+</head>
+<body>
+
+<div class="device" id="device">
+<div class="app" id="app" data-screen="start">
+
+  <header class="top">
+    <img src="logo-white.png" alt="팀 람다">
+    <div>
+      <h1>움직임 분석</h1>
+      <div class="meta" id="meta"></div>
+    </div>
+    <div class="spacer"></div>
+    <button class="btn" id="btnOther" style="display:none">다른 영상</button>
+  </header>
+
+  <!-- ① 영상 올리기 -->
+  <section class="screen start">
+    <div class="drop">
+      <h2>분석할 영상을 올려 주세요</h2>
+      <input type="file" id="file" accept="video/*" tabindex="-1">
+      <button class="btn primary" id="btnUpload">영상 고르기</button>
+      <p class="note">영상은 이 기기 안에서만 분석해요. 다른 곳으로 보내지 않아요.</p>
+      <p class="err" id="startErr" role="alert"></p>
+    </div>
+    <div class="panel">
+      <h2>이렇게 찍으면 더 정확해요</h2>
+      <ul class="tips">
+        <li><b>선수가 화면에 크게</b> 나오게 찍어요. 작게 찍히면 점이 흔들려요.</li>
+        <li>빠른 동작은 <b>슬로 모션</b>으로 찍어요. 장면 사이가 0.033초에서 0.008초까지 촘촘해져요.</li>
+        <li>카톡으로 받은 영상 말고 <b>원본 파일</b>을 올려요. 카톡은 화질을 줄여요.</li>
+        <li>가능하면 <b>카메라를 고정</b>해요.</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- ② 선수 짚기 -->
+  <section class="screen pick">
+    <div class="pick-wrap">
+      <div class="pick-img" id="pickImg"><canvas id="pickCv" width="540" height="960" aria-label="영상 첫 장면"></canvas><div class="pick-box" id="pickBox" style="display:none"><span>이 선수</span></div></div>
+      <div class="pick-side">
+        <h2 id="pickTitle">선수를 찾고 있어요</h2>
+        <p id="pickMsg">첫 장면에서 선수를 찾고 있어요. 잠시만 기다려 주세요.</p>
+        <p id="pickMsg2"></p>
+        <div class="row">
+          <button class="btn primary" id="btnStart" disabled>맞아요, 분석 시작</button>
+          <button class="btn" id="btnRepick" disabled>직접 짚을게요</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 분석 중 -->
+  <section class="screen run">
+    <div class="run-box">
+      <h2>분석하고 있어요</h2>
+      <div class="run-count" id="runCount" aria-live="polite">0<small>장 분석했어요</small></div>
+      <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="runBar"><i id="runFill"></i></div>
+      <p id="runMsg">영상을 한 장씩 넘기며 몸의 점을 찾고 있어요. 이 화면을 닫지 말아 주세요.</p>
+      <button class="btn" id="btnStop">그만두기</button>
+    </div>
+  </section>
+
+  <!-- ③ 보기 -->
+  <section class="screen view">
+    <div class="col left">
+      <div class="stage" id="stage">
+        <canvas id="cv" width="720" height="720" aria-label="선수 확대 화면"></canvas>
+      </div>
+      <div class="transport">
+        <button class="btn" id="bPrev" aria-label="한 장 뒤로">◀ 한 장</button>
+        <button class="btn primary" id="bPlay">재생</button>
+        <button class="btn" id="bNext" aria-label="한 장 앞으로">한 장 ▶</button>
+        <div class="readout"><span id="rFrame">1 / 1장</span><small id="rTime">0.000초</small></div>
+        <input type="range" id="seek" min="0" max="1" value="0" aria-label="장면 옮기기">
+        <div class="speed">재생 속도
+          <button class="chip" data-sp="1" aria-pressed="false">그대로</button>
+          <button class="chip" data-sp="0.25" aria-pressed="true">4배 느리게</button>
+          <button class="chip" data-sp="0.1" aria-pressed="false">10배 느리게</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="col right">
+      <div class="panel p-table">
+        <h2>이 장면의 관절 각도</h2>
+        <table class="angles" id="tbl">
+          <thead><tr><th>관절</th><th>왼쪽</th><th>오른쪽</th><th>좌우 차이</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="hint">줄을 누르면 아래 그래프가 그 관절로 바뀌어요.</p>
+      </div>
+
+      <div class="panel p-single">
+        <h2 id="singleTitle">무릎 각도</h2>
+        <div class="now"><div class="l">왼쪽<b id="nowL">–</b></div><div class="r">오른쪽<b id="nowR">–</b></div></div>
+        <svg class="chart" id="chart" role="img" aria-label="시간에 따른 각도 그래프"></svg>
+        <div class="legend"><span><i></i>왼쪽</span><span><i class="r"></i>오른쪽</span><span><i class="g"></i>추측 구간</span></div>
+        <p class="hint">그래프를 누르면 그 장면으로 가요. 각도는 화면에서 보이는 대로 잰 값이라, 카메라 방향에 따라 실제와 다를 수 있어요.</p>
+      </div>
+    </div>
+  </section>
+
+</div>
+</div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

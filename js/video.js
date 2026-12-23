@@ -1,0 +1,199 @@
+// 영상 파일 열기 · 초당 장면 수 알아내기 · 장면을 한 장씩 정확히 찾아가기
+// 장면 그림은 쌓아 두지 않는다. 필요할 때 그 시각으로 옮겨 가서 그린다.
+
+const COMMON_FPS = [24000 / 1001, 24, 25, 30000 / 1001, 30, 48, 50, 60000 / 1001, 60, 90, 100, 120000 / 1001, 120, 200, 240000 / 1001, 240];
+
+const once = (el, ev) => new Promise((res) => el.addEventListener(ev, res, { once: true }));
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export async function openVideo(file) {
+  const v = document.createElement('video');
+  v.muted = true;
+  v.playsInline = true;
+  v.preload = 'auto';
+  // 화면 밖에 둔다(사파리는 화면에 붙어 있는 영상 요소여야 장면 알림이 온다)
+  v.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none';
+  v.setAttribute('aria-hidden', 'true');
+  let url = URL.createObjectURL(file);
+  document.body.appendChild(v);
+  const fail = (msg) => { v.remove(); URL.revokeObjectURL(url); throw new Error(msg); };
+  v.src = url;
+  await Promise.race([
+    once(v, 'loadeddata'),
+    once(v, 'error').then(() => fail('열 수 없는 영상')),
+    sleep(20000).then(() => fail('영상을 여는 데 너무 오래 걸림')),
+  ]);
+  if (!v.videoWidth || !v.videoHeight || !isFinite(v.duration) || v.duration <= 0) fail('영상 크기를 알 수 없음');
+  // 영상을 새 주소로 다시 연다. 웹킷 시험 엔진에서는 영상을 연 지 20초쯤 지나면 파일을 더 읽지 못해
+  // 장면 알림이 끊기고 그림이 예전 장면에 머물렀다(12-23 시험). 같은 파일로 주소를 새로 만들면 되살아난다.
+  async function reopen() {
+    const old = url;
+    url = URL.createObjectURL(file);
+    const loaded = once(v, 'loadeddata');
+    v.src = url;
+    await Promise.race([loaded, sleep(5000)]);
+    URL.revokeObjectURL(old);
+  }
+  return { video: v, file, reopen, get url() { return url; }, dispose() { v.pause(); v.removeAttribute('src'); v.load(); v.remove(); URL.revokeObjectURL(url); } };
+}
+
+// 한 시각으로 옮겨 가고, 다 옮겼다는 알림(seeked)을 기다린다. 제때 안 오면 false.
+function go(v, t, ms = 2500) {
+  return new Promise((resolve) => {
+    let done = false;
+    const end = (ok) => { if (done) return; done = true; v.removeEventListener('seeked', onSeeked); clearTimeout(timer); resolve(ok); };
+    const onSeeked = () => end(true);
+    const timer = setTimeout(() => end(false), ms);
+    v.addEventListener('seeked', onSeeked);
+    v.currentTime = t;
+  });
+}
+
+// 사파리(웹킷)는 재생한 직후 먼 장면으로 가라고 하면 「옮기는 중」에서 멈춰 버릴 때가 있다(12-23 시험에서 확인).
+// 영상을 다시 불러오면 풀린다. 파일은 기기 안에 있어 금방 끝난다.
+async function revive(v) {
+  const loaded = once(v, 'loadeddata');
+  v.load();
+  await Promise.race([loaded, sleep(5000)]);
+}
+
+function snapFps(x) {
+  let best = x, err = 0.01;
+  for (const c of COMMON_FPS) { const e = Math.abs(x - c) / c; if (e < err) { err = e; best = c; } }
+  return best;
+}
+
+// 장면이 화면에 올라올 때마다 오는 알림(requestVideoFrameCallback)으로 장면 시각을 읽어 초당 장면 수를 알아낸다.
+export async function probeTiming(v) {
+  if (!('requestVideoFrameCallback' in v)) throw new Error('이 브라우저는 장면 시각을 알려 주지 않음');
+  const seen = [];
+  v.currentTime = 0;
+  v.playbackRate = 0.5;
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(); } };
+    const cb = (now, meta) => {
+      seen.push([meta.mediaTime, meta.presentedFrames]);
+      if (seen.length >= 20 || meta.mediaTime > v.duration - 0.05) return finish();
+      v.requestVideoFrameCallback(cb);
+    };
+    v.requestVideoFrameCallback(cb);
+    v.play().catch(finish);
+    setTimeout(finish, 4000);
+  });
+  v.pause();
+  v.playbackRate = 1;
+  // 재생을 멈춘 직후 가까운 첫 장면으로 먼저 간다(웹킷 멈춤을 피한다). 그래도 멈추면 다시 불러온다.
+  if (!(await go(v, 0, 1500))) await revive(v);
+  if (seen.length < 3) throw new Error('장면 시각을 읽지 못함');
+  // 방법 1: 장면이 하나도 안 빠지고 이어진 쌍의 시각 차이의 가운데값
+  const diffs = [];
+  for (let i = 1; i < seen.length; i++) if (seen[i][1] - seen[i - 1][1] === 1 && seen[i][0] > seen[i - 1][0]) diffs.push(seen[i][0] - seen[i - 1][0]);
+  let est;
+  if (diffs.length >= 3) { diffs.sort((a, b) => a - b); est = 1 / diffs[diffs.length >> 1]; }
+  else { // 방법 2: 올라온 장면 수 ÷ 지난 시간
+    const a = seen[0], b = seen[seen.length - 1];
+    est = (b[1] - a[1]) / (b[0] - a[0]);
+  }
+  if (!isFinite(est) || est <= 0) throw new Error('초당 장면 수를 계산하지 못함');
+  const fps = snapFps(est);
+  const first = seen[0][0];
+  let phase = first - Math.floor(first * fps + 0.01) / fps;
+  if (phase < 0.02 / fps) phase = 0;
+  v.playbackRate = 1;
+  const n = Math.round((v.duration - phase) * fps);
+  return { fps, phase, n, estimated: est, firstMediaTime: first, samples: seen.length };
+}
+
+export function makeSeeker(v, timing, reopen) {
+  const bringBack = reopen || (() => revive(v));
+  const { fps, phase } = timing;
+  const timeOf = (i) => phase + (i + 0.5) / fps;
+  let verify = true; // 장면이 올라올 때 알려 주는 시각으로 맞는 장면인지 확인한다(안 오면 끈다)
+  const stats = { checked: 0, wrong: 0, unchecked: 0, worst: 0, revived: 0, mt: [] };
+
+  async function seek(i) {
+    const t = timeOf(i);
+    for (let attempt = 0; ; attempt++) {
+      let mt = null, handle = null, mtPromise = null;
+      if (verify) mtPromise = new Promise((res) => { handle = v.requestVideoFrameCallback((now, meta) => res(meta.mediaTime)); });
+      let ok = true;
+      const moved = Math.abs(v.currentTime - t) > 1e-6 || v.seeking;
+      if (moved) ok = await go(v, t);
+      if (!ok) { // 옮기다 멈췄다: 한 번은 영상을 다시 불러와서 다시 해 본다
+        if (handle != null && v.cancelVideoFrameCallback) v.cancelVideoFrameCallback(handle);
+        if (attempt >= 1) throw new Error('장면을 찾지 못함');
+        stats.revived++;
+        await bringBack();
+        continue;
+      }
+      if (verify) {
+        mt = await Promise.race([mtPromise, sleep(400).then(() => null)]);
+        if (mt == null) {
+          if (handle != null && v.cancelVideoFrameCallback) v.cancelVideoFrameCallback(handle);
+          // 전에는 오던 장면 알림이 끊겼다 → 영상을 다시 열고 한 번 더 해 본다
+          if (moved && stats.checked > 0 && attempt === 0) { stats.revived++; await bringBack(); continue; }
+          stats.unchecked++; if (stats.unchecked >= 3 && stats.checked === 0) verify = false;
+        } else {
+          stats.checked++; stats.mt[i] = mt;
+          const off = Math.abs(mt - (phase + i / fps)) * fps; // 어긋남(장면 수 단위)
+          if (off > 0.5) stats.wrong++;
+          if (off > stats.worst) stats.worst = off;
+        }
+      }
+      return mt;
+    }
+  }
+  return { timeOf, seek, stats };
+}
+
+// 영상 끝에 장면이 모자라면(소리가 더 길게 들어 있는 경우 등) 끝 장면 수를 줄인다.
+export async function fitEnd(seeker, timing) {
+  let n = timing.n;
+  for (let k = 0; k < 6 && n > 1; k++) {
+    const mt = await seeker.seek(n - 1);
+    if (mt == null) break;
+    if (Math.abs(mt - (timing.phase + (n - 1) / timing.fps)) * timing.fps > 0.5) n--; else break;
+  }
+  return n;
+}
+
+// VideoFrame을 믿어도 되는지 한 번 시험한다.
+// 사파리(웹킷)는 VideoFrame의 일부만 잘라 그리면 엉뚱한 그림이 나온다(12-23 시험: 같은 자리 밝기 차이 평균 49).
+// 그러면 선수 둘레를 잘라 보는 자세 모델이 선수를 못 찾는다. 영상에서 바로 자른 그림과 같을 때만 VideoFrame을 쓴다.
+let videoFrameOk = null;
+export function frameSource() { return videoFrameOk ? 'VideoFrame' : 'ImageBitmap'; }
+function testVideoFrame(v) {
+  if (typeof VideoFrame !== 'function') return false;
+  let vf = null;
+  try {
+    const W = v.videoWidth, H = v.videoHeight;
+    const w = Math.max(8, Math.min(96, W >> 2)), h = Math.max(8, Math.min(96, H >> 2));
+    const sx = Math.floor(W * 0.37), sy = Math.floor(H * 0.61);   // 가운데도 모서리도 아닌 자리
+    const grab = (src) => {
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      const x = c.getContext('2d', { willReadFrequently: true });
+      x.drawImage(src, sx, sy, w, h, 0, 0, w, h);
+      return x.getImageData(0, 0, w, h).data;
+    };
+    vf = new VideoFrame(v);
+    const a = grab(v), b = grab(vf);
+    let sum = 0;
+    for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+    return sum / a.length < 1.5;
+  } catch (e) { return false; } finally { if (vf) vf.close(); }
+}
+
+// 지금 화면에 있는 장면을 일꾼에게 넘길 그림으로 만든다. VideoFrame은 복사 없이 넘어가서 빠르다(못 믿는 브라우저는 ImageBitmap).
+export async function frameBitmap(v) {
+  if (videoFrameOk === null) videoFrameOk = testVideoFrame(v);
+  if (videoFrameOk) {
+    try { return new VideoFrame(v); } catch (e) { /* 아래로 */ }
+  }
+  try { return await createImageBitmap(v); }
+  catch (e) {
+    const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext('2d').drawImage(v, 0, 0);
+    return createImageBitmap(c);
+  }
+}
