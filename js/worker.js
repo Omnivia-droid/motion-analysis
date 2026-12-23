@@ -2,6 +2,7 @@
 // 입력 만들기와 출력 풀기는 rtmlib(Apache-2.0)의 RTMPose·YOLOX 처리를 그대로 옮겼다.
 // 영상 그림은 이 일꾼 안에서만 쓰고 밖으로 보내지 않는다.
 
+import './netguard.js';
 import { checkData, sample, maxDiff, TOL } from './gpucheck.js';
 
 const BASE = new URL('../', import.meta.url);
@@ -11,6 +12,7 @@ const DET = 416;                                    // YOLOX tiny 입력
 const GOOD = 0.3;                                   // 이 점수 넘는 점만 따라가기에 쓴다
 
 let ort = null, pose = null, det = null, epName = '', track = null, gpuCheck = null;
+let port3d = null;                                  // 입체 일꾼으로 가는 길(worker3d.js). 장면 그림과 선수 위치를 넘긴다.
 const canvas = new OffscreenCanvas(16, 16);
 const cctx = canvas.getContext('2d', { willReadFrequently: true });
 
@@ -150,13 +152,14 @@ function gridFp(bmp) {
 }
 const fpDiff = (a, b) => a.reduce((s, v, i) => s + Math.abs(v - b[i]), 0) / a.length;
 
-async function detect(bmp) {
-  const [W, H] = sizeOf(bmp), ratio = Math.min(DET / H, DET / W);
-  const rw = Math.floor(W * ratio), rh = Math.floor(H * ratio);
+// 그림의 한 구역(sx, sy에서 가로 sw, 세로 sh)을 사람 찾기 크기로 줄이거나 키워 넣고, 찾은 상자를 전체 그림 좌표로 돌려준다
+async function detectRegion(bmp, sx, sy, sw, sh) {
+  const ratio = Math.min(DET / sh, DET / sw);
+  const rw = Math.floor(sw * ratio), rh = Math.floor(sh * ratio);
   canvas.width = DET; canvas.height = DET;
   cctx.fillStyle = 'rgb(114,114,114)'; cctx.fillRect(0, 0, DET, DET);
   cctx.imageSmoothingQuality = 'low';
-  cctx.drawImage(bmp, 0, 0, W, H, 0, 0, rw, rh);
+  cctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, rw, rh);
   const px = cctx.getImageData(0, 0, DET, DET).data, plane = DET * DET, out = new Float32Array(3 * plane);
   for (let i = 0; i < plane; i++) { out[i] = px[i * 4 + 2]; out[plane + i] = px[i * 4 + 1]; out[2 * plane + i] = px[i * 4]; } // BGR, 0~255 그대로
   const res = await det.run({ input: new ort.Tensor('float32', out, [1, 3, DET, DET]) });
@@ -164,10 +167,44 @@ async function detect(bmp) {
   for (let i = 0; i < n; i++) {
     const s = d[i * 5 + 4];
     top.push(s);
-    if (s > 0.3) boxes.push([d[i * 5] / ratio, d[i * 5 + 1] / ratio, d[i * 5 + 2] / ratio, d[i * 5 + 3] / ratio, s]);
+    if (s > 0.3) boxes.push([sx + d[i * 5] / ratio, sy + d[i * 5 + 1] / ratio, sx + d[i * 5 + 2] / ratio, sy + d[i * 5 + 3] / ratio, s]);
   }
+  return { boxes, top };
+}
+const iou = (a, b) => {
+  const w = Math.min(a[2], b[2]) - Math.max(a[0], b[0]), h = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+  if (w <= 0 || h <= 0) return 0;
+  const i = w * h; return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i);
+};
+
+// 전체 그림에서 한 번 찾고, 멀리서 찍혀 작은 선수를 위해 그림을 겹치는 구역으로 나눠 크게 본 뒤 구역마다 한 번씩 더 찾는다.
+// 1차: 짧은 변 크기의 구역 셋(긴 쪽으로). 그래도 아무도 없으면 2차: 그 절반 크기 구역을 반씩 겹쳐 전체를 훑는다(느리지만 첫 장면 한 번뿐).
+// 구역 안쪽 가장자리에서 잘린 상자는 버리고(겹치는 옆 구역에 온전히 들어 있다), 같은 사람을 두 번 잡은 것은 점수 높은 쪽만 남긴다.
+async function detect(bmp) {
+  const [W, H] = sizeOf(bmp);
+  const full = await detectRegion(bmp, 0, 0, W, H);
+  const all = full.boxes.slice(), top = full.top.slice();
+  let tiles = 0;
+  const steps = (len, side) => { const n = Math.max(1, Math.ceil((len - side) / (side / 2)) + 1), o = []; for (let i = 0; i < n; i++) o.push(n === 1 ? 0 : Math.round((len - side) * i / (n - 1))); return o; };
+  const pass = async (side) => {
+    const EDGE = side * 0.02;
+    for (const sy of steps(H, side)) for (const sx of steps(W, side)) {
+      const r = await detectRegion(bmp, sx, sy, side, side); tiles++;
+      top.push(...r.top);
+      for (const b of r.boxes) {
+        const cut = (b[0] < sx + EDGE && sx > 0) || (b[2] > sx + side - EDGE && sx + side < W) || (b[1] < sy + EDGE && sy > 0) || (b[3] > sy + side - EDGE && sy + side < H);
+        if (!cut) all.push(b);
+      }
+    }
+  };
+  const S = Math.min(W, H), L = Math.max(W, H);
+  if (L / S >= 1.25) await pass(S);
+  if (!all.length && S >= 640) await pass(Math.round(S / 2));
+  all.sort((a, b) => b[4] - a[4]);
+  const boxes = [];
+  for (const b of all) if (!boxes.some((k) => iou(k, b) > 0.5)) boxes.push(b);
   top.sort((a, b) => b - a);
-  return { boxes, top: top.slice(0, 5).map((v) => +v.toFixed(2)) };
+  return { boxes, top: top.slice(0, 5).map((v) => +v.toFixed(2)), fullTop: +Math.max(0, ...full.top).toFixed(2), tiles };
 }
 
 // ── 직접 짚기: 누른 점을 가운데로 크기가 다른 후보 상자를 시험해 점수가 가장 높은 것을 고른다 ──
@@ -197,11 +234,20 @@ async function probe(bmp, tx, ty) {
   return { found: true, weak: !sure, box, kp: best.kp, sc: best.sc, mean, good, tries: log };
 }
 
+// 화면이 쓰는 확대 창의 원료: 점수 0.3 넘는 점이 6개 이상이면 그 점들을 감싼 상자의 중심과 긴 변의 1.7배. 아니면 null.
+function rawWindow(kp, sc) {
+  let c = 0, x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let j = 0; j < sc.length; j++) if (sc[j] > GOOD) { c++; x0 = Math.min(x0, kp[j * 2]); x1 = Math.max(x1, kp[j * 2]); y0 = Math.min(y0, kp[j * 2 + 1]); y1 = Math.max(y1, kp[j * 2 + 1]); }
+  return c >= 6 ? [(x0 + x1) / 2, (y0 + y1) / 2, Math.max(x1 - x0, y1 - y0) * 1.7] : null;
+}
+
 // ── 따라가기 ──
 let queue = Promise.resolve();
 self.onmessage = (e) => {
   const m = e.data;
-  if (m.type === 'abort') { track = null; return; }       // 쌓인 일을 비우지 않고 건너뛰게 한다
+  if (m.type === 'port3d') { port3d = m.port; return; }
+  if (m.type === 'drop3d') { if (track) track.with3d = false; return; }
+  if (m.type === 'abort') { if (track && track.with3d) port3d.postMessage({ type: 'abort' }); track = null; return; }       // 쌓인 일을 비우지 않고 건너뛰게 한다
   queue = queue.then(() => handle(m)).catch((err) => self.postMessage({ type: 'error', where: m.type, message: String(err && err.message || err) }));
 };
 
@@ -212,27 +258,36 @@ async function handle(m) {
   } else if (m.type === 'detect') {
     const t0 = performance.now();
     const inputDiff = m.fp ? fpDiff(gridFp(m.bitmap), m.fp) : null;
-    const { boxes, top } = await detect(m.bitmap);
+    const { boxes, top, fullTop, tiles } = await detect(m.bitmap);
+    // 찾은 상자마다(점수 높은 순으로 8개까지) 자세를 한 번 재 본다. 가방·기구나 몸이 잘린 구경꾼은 자세 점수가 낮다.
+    // 상자 끝에 [자세 평균 점수, 믿을 만한 점 개수]를 붙여 보내고, 누구를 고를지는 화면이 정한다.
+    for (const bx of boxes.slice(0, 8)) {
+      const r = await runPose(m.bitmap, bx.slice(0, 4));
+      bx.push(+body17(r.sc).toFixed(3), r.sc.reduce((a, v) => a + (v > GOOD ? 1 : 0), 0));
+    }
     m.bitmap.close();
-    self.postMessage({ type: 'detected', boxes, top, inputDiff, ms: performance.now() - t0 });
+    self.postMessage({ type: 'detected', boxes, top, fullTop, tiles, inputDiff, ms: performance.now() - t0 });
   } else if (m.type === 'probe') {
     const t0 = performance.now();
     const r = await probe(m.bitmap, m.x, m.y);
     m.bitmap.close();
     self.postMessage({ type: 'probed', ...r, ms: performance.now() - t0 });
   } else if (m.type === 'begin') {
-    track = { box: m.box.slice(0, 4), lost: 0 };
+    track = { box: m.box.slice(0, 4), lost: 0, with3d: !!(m.with3d && port3d) };
+    if (track.with3d) port3d.postMessage({ type: 'begin', run: m.run, n: m.n, box: track.box });
   } else if (m.type === 'frame') {
     const bmp = m.bitmap;
     if (!track) { bmp.close(); self.postMessage({ type: 'frame', i: m.i, run: m.run, skipped: true }); return; }
     const t0 = performance.now();
-    const used = track.box.slice();
-    const r = await runPose(bmp, track.box);
+    const tr = track;                           // 계산하는 사이 「그만두기」가 와도 이 장면은 끝까지 마무리한다
+    const used = tr.box.slice();
+    const r = await runPose(bmp, tr.box);
     const [bw, bh] = sizeOf(bmp);
     const nb = nextBox(r.kp, r.sc, bw, bh, 0.25);
     let lost = false;
-    if (nb) track.box = nb; else { lost = true; track.lost++; }
-    bmp.close();
+    if (nb) tr.box = nb; else { lost = true; tr.lost++; }
+    if (tr.with3d) port3d.postMessage({ type: 'frame', i: m.i, run: m.run, raw: rawWindow(r.kp, r.sc), bmp }, [bmp]);   // 그림은 입체 일꾼이 닫는다
+    else bmp.close();
     self.postMessage({ type: 'frame', i: m.i, run: m.run, kp: r.kp, sc: r.sc, lost, box: used, ms: performance.now() - t0 }, [r.kp.buffer, r.sc.buffer]);
   }
 }

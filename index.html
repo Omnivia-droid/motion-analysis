@@ -4,8 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
+<meta http-equiv="Content-Security-Policy" content="connect-src 'self' blob: data:">
 <title>움직임 분석 — 지도자용</title>
 <link rel="icon" href="data:,">
+<script type="importmap">
+{ "imports": { "three": "./vendor/three/build/three.module.js", "three/addons/": "./vendor/three/examples/jsm/" } }
+</script>
 <style>
   :root {
     --bg:#140C09; --surface:#1D1411; --raised:#2A1E19; --line:#4A382A;
@@ -75,6 +79,20 @@
   .stage { position:relative; background:#000; border:1px solid var(--line); }
   .stage canvas { display:block; width:100%; height:auto; aspect-ratio:1/1; touch-action:none; }
 
+  .stage-tools { position:absolute; left:var(--s1); top:var(--s1); display:flex; gap:var(--s1); z-index:2; }
+  .stage-tools .chip { background:rgba(20,12,9,.82); }
+  .stage-tools .chip[aria-pressed="true"] { background:var(--accent); }
+  .stage-note { position:absolute; left:var(--s1); right:var(--s1); bottom:var(--s1); background:rgba(20,12,9,.82); color:var(--text); font-size:13px; line-height:1.5; padding:6px 8px; display:none; z-index:2; pointer-events:none; }
+  .stage.three .stage-note { display:block; }
+  .stage3d { position:absolute; inset:0; display:none; }
+  .stage.three .stage3d { display:block; }
+  .stage.three #cv { visibility:hidden; }
+  .stage-msg { position:absolute; left:var(--s2); right:var(--s2); top:50%; transform:translateY(-50%); text-align:center; font-size:15px; line-height:1.6; color:var(--text); background:rgba(20,12,9,.82); padding:var(--s2); display:none; z-index:1; pointer-events:none; }
+  .stage-msg.on { display:block; }
+  .dirs { display:none; align-items:center; gap:var(--s1); flex-wrap:wrap; color:var(--sub); font-size:14px; }
+  .app[data-mode="3d"] .dirs { display:flex; }
+  .app[data-use3d="0"] .stage-tools { display:none; }   /* 입체 보기를 끈 동안에는 「영상 / 입체로 돌려 보기」 단추를 숨긴다 */
+
   .transport { display:grid; grid-template-columns:auto auto auto 1fr; gap:var(--s1); align-items:center; }
   .transport .btn { padding:0 12px; white-space:nowrap; }
   .transport input[type=range] { grid-column:1 / -1; width:100%; height:48px; accent-color:var(--accent); margin:0; }
@@ -109,6 +127,24 @@
 
   svg.chart { width:100%; height:180px; display:block; background:var(--bg); border:1px solid var(--line); cursor:crosshair; touch-action:none; }
   .col { display:flex; flex-direction:column; gap:var(--s2); min-width:0; }
+
+
+  /* 기억한 결과(처음 화면) · 불러왔다는 안내 · 저장 */
+  .mem { display:flex; flex-direction:column; gap:var(--s1); border-top:1px solid var(--line); padding-top:var(--s2); }
+  .mem[hidden], .loaded[hidden], .exp[hidden], .exp [hidden] { display:none; }
+  .mem-row { display:flex; flex-wrap:wrap; align-items:center; gap:var(--s2); font-size:15px; }
+  .mem .note { margin:0; color:var(--sub); font-size:14px; line-height:1.6; }
+  .loaded { display:flex; flex-wrap:wrap; align-items:center; gap:var(--s2); border:1px solid var(--line); border-left:3px solid var(--accent); background:var(--surface); padding:var(--s1) var(--s2); font-size:15px; }
+  .loaded span { flex:1 1 200px; }
+  .savebar { display:flex; flex-wrap:wrap; gap:var(--s1); }
+  .savebar .btn { flex:1 1 150px; }
+  .save-note, .save-msg { margin:0; color:var(--sub); font-size:13px; line-height:1.6; }
+  .save-msg:empty { display:none; }
+  .exp { border:1px solid var(--line); background:var(--bg); padding:var(--s2); display:flex; flex-direction:column; gap:var(--s1); }
+  .exp h3 { margin:0; font-size:16px; font-weight:800; }
+  .exp .run-count { font-size:24px; }
+  .exp p { margin:0; color:var(--sub); font-size:14px; line-height:1.6; }
+  .app[data-busy="1"] .busy-lock { opacity:.45; }
 
   /* 넓은 화면 */
   @container (min-width: 900px) {
@@ -151,6 +187,10 @@
         <li>가능하면 <b>카메라를 고정</b>해요.</li>
       </ul>
     </div>
+    <div class="mem" id="mem" hidden>
+      <div class="mem-row"><span id="memCount">이 기기에 기억한 분석 결과 0개</span><button class="btn" id="btnForget">기억한 결과 지우기</button></div>
+      <p class="note">영상은 저장하지 않고 분석한 숫자만 이 기기에 남겨요. 브라우저 기록을 지우면 같이 사라져요.</p>
+    </div>
   </section>
 
   <!-- ② 선수 짚기 -->
@@ -188,10 +228,23 @@
   <!-- ③ 보기 -->
   <section class="screen view">
     <div class="col left">
+      <div class="loaded" id="loaded" hidden><span>전에 분석한 결과를 불러왔어요.</span><button class="btn" id="btnRedo">다시 분석하기</button></div>
       <div class="stage" id="stage">
         <canvas id="cv" width="720" height="720" aria-label="선수 확대 화면"></canvas>
+        <div class="stage3d" id="stage3d" aria-label="입체 뼈대 화면"></div>
+        <div class="stage-msg" id="msg3d" role="status"></div>
+        <div class="stage-tools">
+          <button class="chip" id="tVideo" aria-pressed="true">영상</button>
+          <button class="chip" id="t3d" aria-pressed="false">입체로 돌려 보기</button>
+        </div>
+        <div class="stage-note">옆으로 밀면 돌아가요. 카메라에 안 보이는 쪽은 추측이에요.</div>
       </div>
-      <div class="transport">
+      <div class="dirs" id="dirs">보는 방향
+        <button class="chip" data-look="camera" aria-pressed="true">찍은 방향</button>
+        <button class="chip" data-look="side" aria-pressed="false">옆에서</button>
+        <button class="chip" data-look="top" aria-pressed="false">위에서</button>
+      </div>
+      <div class="transport busy-lock" id="transport">
         <button class="btn" id="bPrev" aria-label="한 장 뒤로">◀ 한 장</button>
         <button class="btn primary" id="bPlay">재생</button>
         <button class="btn" id="bNext" aria-label="한 장 앞으로">한 장 ▶</button>
@@ -203,9 +256,29 @@
           <button class="chip" data-sp="0.1" aria-pressed="false">10배 느리게</button>
         </div>
       </div>
+      <div class="panel p-save">
+        <h2>저장하기</h2>
+        <div class="savebar">
+          <button class="btn" id="btnPhoto">이 장면 사진 저장</button>
+          <button class="btn" id="btnVideo">점·선 영상 저장</button>
+        </div>
+        <p class="save-note" id="saveNote">지금 고른 재생 속도(4배 느리게)로 저장돼요.</p>
+        <p class="save-msg" id="saveMsg" role="status"></p>
+        <div class="exp" id="exp" hidden>
+          <h3 id="expTitle">영상을 만들고 있어요</h3>
+          <div class="run-count" id="expCount" aria-live="polite">0<small>/ 0장</small></div>
+          <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" id="expBar"><i id="expFill"></i></div>
+          <p id="expMsg"></p>
+          <div class="row">
+            <button class="btn" id="btnExpCancel">그만두기</button>
+            <button class="btn primary" id="btnExpSave" hidden>저장하기</button>
+            <button class="btn" id="btnExpClose" hidden>닫기</button>
+          </div>
+        </div>
+      </div>
     </div>
 
-    <div class="col right">
+    <div class="col right busy-lock" id="colRight">
       <div class="panel p-table">
         <h2>이 장면의 관절 각도</h2>
         <table class="angles" id="tbl">

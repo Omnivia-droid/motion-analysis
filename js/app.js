@@ -1,5 +1,8 @@
 // 움직임 분석 — 지도자용. 화면 ① 영상 올리기 → ② 선수 짚기 → 분석 중 → ③ 보기(시안 B).
 // 영상은 이 기기 안에서만 쓴다. 이 파일은 같은 주소의 정적 파일 말고는 어디에도 요청하지 않는다.
+import './netguard.js';
+import { fileKey, loadResult, saveResult, countResults, clearResults } from './save.js';
+import { deliver, canvasPng, pickRoute, makeVideo } from './export.js';
 import { openVideo, probeTiming, makeSeeker, fitEnd, frameBitmap, setFrameMode, getFrameMode, frameSource } from './video.js';
 
 const $ = (id) => document.getElementById(id);
@@ -29,6 +32,30 @@ worker.onmessage = (e) => {
 worker.onerror = (e) => { workerErr = e.message; worker._ready(null); };
 worker.postMessage({ type: 'init', ep: params.get('ep') || 'auto' });
 
+// ── 입체 일꾼 (미디어파이프 세계 좌표). 몸의 점 일꾼과 따로 돌고, 장면 그림은 두 일꾼이 직접 주고받는다 ──
+// 12-24: 지도자 의견으로 입체 보기는 넣지 않기로 했다. 기본은 끔 — 입체 일꾼을 만들지 않아 도구(45MB)도 받지 않는다.
+// 다시 볼 때만 주소 끝에 ?3d=1 을 붙인다(?demo=… 로 열면 저절로 켠다).
+const USE3D = (params.get('3d') === '1' || !!params.get('demo')) && params.get('no3d') !== '1';
+app.dataset.use3d = USE3D ? '1' : '0';
+const MODEL3D = params.get('m3') || 'heavy';          // 입체 모델: heavy | full | lite (시험 뒤 정함)
+let w3Info = null, w3Err = USE3D ? null : '입체 보기 끔';
+const worker3 = USE3D ? new Worker(new URL('./worker3d.js', import.meta.url), { type: 'module' }) : { postMessage() {} };
+const w3Ready = new Promise((res) => { worker3._ready = res; });
+worker3.onmessage = (e) => {
+  const m = e.data;
+  if (m.type === 'ready') { w3Info = m; worker3._ready(m); }
+  else if (m.type === 'pose3d') onPose3d(m);
+  else if (m.type === 'error') {
+    w3Err = m.message; console.warn('입체 일꾼 오류:', m.message);
+    if (m.where === 'init') worker3._ready(null); else lose3d();
+  }
+};
+worker3.onerror = (e) => { w3Err = e.message; console.warn('입체 일꾼 오류:', e.message); worker3._ready(null); lose3d(); };
+if (USE3D) {
+  const ch = new MessageChannel(); worker.postMessage({ type: 'port3d', port: ch.port1 }, [ch.port1]); worker3.postMessage({ type: 'port', port: ch.port2 }, [ch.port2]);
+  worker3.postMessage({ type: 'init', model: MODEL3D });
+} else worker3._ready(null);
+
 // ── 안 될 때 알려 줄 정보(선수 짚기 화면 아래에 접어 둔다). 영상 그림은 들어가지 않고 숫자만 ──
 const diag = { inputDiff: null, top: null, tries: null, switched: false };
 if (params.get('fm')) setFrameMode(+params.get('fm') || 0);   // 시험용: 장면 그림 뜨는 방식을 정해 놓고 연다
@@ -36,7 +63,8 @@ function showDiag() {
   const w = workerInfo || {}, g = w.gpuCheck, L = [];
   L.push('계산: ' + (w.ep === 'webgpu' ? '그래픽(WebGPU)' : w.ep === 'wasm' ? '기본(wasm)' : '준비 안 됨') + (g ? ' · 자가 시험 ' + (g.ok ? '통과' : '실패 → 기본으로 바꿈') + (g.diff != null ? ' (' + (+g.diff).toPrecision(2) + ')' : '') + (g.why ? ' ' + g.why : '') : '') + (diag.switched ? ' · 도중에 기본으로 바꿈' : ''));
   L.push('장면 그림: 방식 ' + getFrameMode() + (getFrameMode() === 0 ? '(' + frameSource() + ')' : '') + (diag.inputDiff != null ? ' · 화면과 차이 ' + diag.inputDiff.toFixed(1) : ''));
-  if (diag.top) L.push('자동 찾기 점수: ' + (diag.top.length ? diag.top.join(', ') : '없음'));
+  if (diag.top) L.push('자동 찾기 점수: ' + (diag.top.length ? diag.top.join(', ') : '없음') + (diag.fullTop != null ? ' · 나누기 전 ' + diag.fullTop + ' · 구역 ' + diag.tiles : ''));
+  if (diag.cands && diag.cands.length) L.push('후보(사람 점수/자세 점수): ' + diag.cands.join(', '));
   if (diag.tries) L.push('직접 짚기: ' + diag.tries.map((t) => t.frac + '→' + t.mean + '(' + t.good + ')').join(' '));
   if (st.vw) L.push('영상: ' + st.vw + '×' + st.vh + ' · 1초에 ' + (+st.fps).toFixed(2) + '장 · ' + st.n + '장');
   if (workerErr) L.push('오류: ' + String(workerErr).slice(0, 160));
@@ -49,13 +77,16 @@ const st = {
   vid: null, timing: null, seeker: null, n: 0, fps: 30, vw: 0, vh: 0, dur: 0,
   box: null, kp: null, sc: null, lostFlags: null, lost: 0, wins: null, series: null,
   frame: 0, sel: 'knee', playing: false, speed: 0.25, aborting: false, failed: false, runId: 0,
-  stats: { frameMs: [], wallMs: 0 },
+  stats: { frameMs: [], wallMs: 0, ms3: [] },
+  use3d: false, w3state: 'ok', w3: null, v3: null, has3: null, win3: null, done3: 0, mode3d: false,
+  fileKey: null, restored: false, savedBytes: 0, exporting: false,
 };
 window.LFC = { st, params, setBox(b) { st.box = b.slice(0, 4); }, info: () => workerInfo };
 
 // ── 화면 바꾸기 ──
 function screen(v) {
   app.dataset.screen = v;
+  if (v === 'start') refreshMem();
   $('btnOther').style.display = v === 'view' ? '' : 'none';
   if (v !== 'view') { stop(); $('meta').textContent = ''; }
 }
@@ -71,7 +102,9 @@ function reset() {
   stop();
   worker.postMessage({ type: 'abort' });
   if (st.vid) st.vid.dispose();
-  Object.assign(st, { vid: null, timing: null, seeker: null, n: 0, box: null, kp: null, sc: null, lostFlags: null, lost: 0, wins: null, series: null, frame: 0, aborting: false, stats: { frameMs: [], wallMs: 0 } });
+  Object.assign(st, { fileKey: null, restored: false, vid: null, timing: null, seeker: null, n: 0, box: null, kp: null, sc: null, lostFlags: null, lost: 0, wins: null, series: null, frame: 0, aborting: false, stats: { frameMs: [], wallMs: 0, ms3: [] }, use3d: false, w3: null, v3: null, has3: null, win3: null, done3: 0 });
+  set3d(false);
+  $('loaded').hidden = true; $('saveMsg').textContent = '';
   $('startErr').textContent = '';
   screen('start');
 }
@@ -80,6 +113,7 @@ const OPEN_ERR = '이 영상은 이 브라우저에서 열 수 없어요. 원본
 
 async function loadFile(file) {
   reset();
+  let found = null;
   screen('pick');
   setPick('wait');
   try {
@@ -91,13 +125,33 @@ async function loadFile(file) {
     st.seeker = makeSeeker(vid.video, st.timing, vid.reopen);
     st.n = await fitEnd(st.seeker, st.timing);
     if (st.n < 2) throw new Error('장면이 너무 적음');
+    // 전에 분석한 같은 영상이면 선수 짚기·분석을 건너뛴다(내용으로 가린다. USE3D일 땐 입체 값이 없어 쓰지 않는다)
+    if (!USE3D) {
+      st.fileKey = await fileKey(file);
+      const rec = await loadResult(st.fileKey, { n: st.n, vw: st.vw, vh: st.vh });
+      found = rec;
+    }
   } catch (err) {
     console.warn('영상 열기 실패:', err.message);
     if (st.vid) { st.vid.dispose(); st.vid = null; }
     return startError(OPEN_ERR);
   }
+  if (found) return restore(found);
   await showFirstFrame();
 }
+
+// 기억해 둔 결과로 보기 화면을 바로 만든다
+function restore(rec) {
+  st.kp = rec.kp; st.sc = rec.sc; st.lostFlags = rec.lostFlags; st.lost = rec.lost; st.box = rec.box; st.restored = true;
+  st.w3 = null; st.v3 = null; st.has3 = null; st.win3 = null;
+  prepareView(); $('loaded').hidden = false; screen('view'); updateSaveNote(); show(0);
+}
+// 「다시 분석하기」: 같은 영상으로 선수 짚기부터 다시 한다
+$('btnRedo').onclick = () => {
+  if (!st.vid || st.exporting) return;
+  stop(); $('loaded').hidden = true; st.restored = false; st.box = null; st.kp = null; st.sc = null; st.wins = null; st.series = null; $('saveMsg').textContent = '';
+  screen('pick'); setPick('wait'); showFirstFrame();
+};
 
 // ── ② 선수 짚기 ──
 const pickCv = $('pickCv'), pctx = pickCv.getContext('2d'), pickBox = $('pickBox');
@@ -169,14 +223,20 @@ async function showFirstFrame() {
     const sendFp = params.get('fptest') && getFrameMode() < 2 ? fp.map((x) => 255 - x) : fp;   // fptest: 시험용 — 그림이 틀린 것으로 치고 방식을 바꾸는 길을 돌려 본다
     worker.postMessage({ type: 'detect', bitmap: bmp, fp: sendFp }, [bmp]);
     try { d = await expect('detected'); } catch (e) { return setPick('fail'); }
-    diag.inputDiff = d.inputDiff; diag.top = d.top;
+    diag.inputDiff = d.inputDiff; diag.top = d.top; diag.fullTop = d.fullTop; diag.tiles = d.tiles; diag.cands = d.boxes.slice(0, 8).map((b) => (+b[4]).toFixed(2) + '/' + (b[5] != null ? (+b[5]).toFixed(2) + '(' + b[6] + ')' : '-'));
     if (!(d.inputDiff > 12) || getFrameMode() >= 2) break;
     setFrameMode(getFrameMode() + 1);
   }
   st.detect = d;
   if (!d.boxes.length) return setPick('none');
   const area = (b) => (b[2] - b[0]) * (b[3] - b[1]);
-  const best = d.boxes.slice().sort((a, b) => area(b) - area(a))[0];
+  // 자세가 제대로 잡히는 사람 가운데 가장 큰 사람을 고른다. 「제대로」는 자세 점수 0.4 이상·믿을 만한 점 8개 이상이면서,
+  // 자세 점수가 가장 좋은 사람의 4분의 3 이상(몸이 잘린 구경꾼·가방은 여기서 빠진다).
+  // 그런 사람이 없으면 사람일 가능성이 가장 높은 상자의 절반 이상인 것 가운데 가장 큰 상자.
+  const bestPose = Math.max(0, ...d.boxes.map((b) => b[5] || 0));
+  const sure = d.boxes.filter((b) => b[5] >= Math.max(0.4, bestPose * 0.75) && b[6] >= 8);
+  const topScore = Math.max(...d.boxes.map((b) => b[4]));
+  const best = (sure.length ? sure : d.boxes.filter((b) => b[4] >= topScore * 0.5)).sort((a, b) => area(b) - area(a))[0];
   st.box = best.slice(0, 4);
   showBox(st.box);
   setPick('found');
@@ -205,6 +265,25 @@ $('btnStart').onclick = () => { if (st.box) analyze(); };
 
 // ── 분석 중 ──
 let runResolve = null, runDone = 0, inflight = 0, inflightWake = null;
+const wake = () => { if (inflightWake) { inflightWake(); inflightWake = null; } };
+// 입체 쪽 일이 멈추면 입체만 포기하고 2D 분석은 그대로 끝낸다. 못 만든 장면은 「없음」으로 남는다.
+function lose3d() { if (st.use3d) { st.use3d = false; st.w3state = 'lost'; worker.postMessage({ type: 'drop3d' }); wake(); maybeFinish(); } }
+function maybeFinish() { if (runResolve && runDone >= st.n && (!st.use3d || st.done3 >= st.n)) runResolve('done'); }
+function progress() {
+  const n = st.n, d = st.use3d ? Math.min(runDone, st.done3) : runDone, el = (performance.now() - st.t0) / 1000;
+  $('runCount').innerHTML = `${d}<small>/ ${n}장 분석했어요</small>`;
+  $('runFill').style.width = (d / n * 100) + '%';
+  $('runBar').setAttribute('aria-valuenow', Math.round(d / n * 100));
+  if (d >= 5) $('runMsg').textContent = `약 ${Math.max(1, Math.round(el / d * (n - d)))}초 남았어요. 이 화면을 닫지 말아 주세요.`;
+}
+function onPose3d(m) {
+  if (m.run !== st.runId || !st.w3) return;
+  st.done3++;
+  if (m.ok) { st.w3.set(m.world, m.i * 99); st.v3.set(m.vis, m.i * 33); st.has3[m.i] = 1; }
+  st.win3.set(m.win, m.i * 3);
+  st.stats.ms3.push(m.ms);
+  wake(); progress(); maybeFinish();
+}
 function failRun(msg) {
   console.warn('분석 실패:', msg);
   st.aborting = true; st.failed = true;
@@ -212,32 +291,33 @@ function failRun(msg) {
 }
 function onFrame(m) {
   if (m.run !== st.runId) return;
-  inflight--; if (inflightWake) { inflightWake(); inflightWake = null; }
+  inflight--; wake();
   if (m.skipped) return;
   st.kp.set(m.kp, m.i * 52); st.sc.set(m.sc, m.i * 26);
   if (m.lost) { st.lostFlags[m.i] = 1; st.lost++; }
   st.stats.frameMs.push(m.ms);
   runDone++;
-  const n = st.n, el = (performance.now() - st.t0) / 1000;
-  $('runCount').innerHTML = `${runDone}<small>/ ${n}장 분석했어요</small>`;
-  $('runFill').style.width = (runDone / n * 100) + '%';
-  $('runBar').setAttribute('aria-valuenow', Math.round(runDone / n * 100));
-  if (runDone >= 5) $('runMsg').textContent = `약 ${Math.max(1, Math.round(el / runDone * (n - runDone)))}초 남았어요. 이 화면을 닫지 말아 주세요.`;
-  if (runDone >= n && runResolve) runResolve('done');
+  progress(); maybeFinish();
 }
 
 async function analyze() {
   const n = st.n, v = st.vid.video;
   st.kp = new Float32Array(n * 52); st.sc = new Float32Array(n * 26); st.lostFlags = new Uint8Array(n); st.lost = 0;
-  st.aborting = false; st.failed = false; st.runId++; runDone = 0; inflight = 0; st.stats = { frameMs: [], wallMs: 0 };
+  st.aborting = false; st.failed = false; st.runId++; runDone = 0; inflight = 0; st.stats = { frameMs: [], wallMs: 0, ms3: [] };
   $('runCount').innerHTML = `0<small>/ ${n}장 분석했어요</small>`; $('runFill').style.width = '0%'; $('runMsg').textContent = '영상을 한 장씩 넘기며 몸의 점을 찾고 있어요. 이 화면을 닫지 말아 주세요.';
   screen('run');
-  worker.postMessage({ type: 'begin', box: st.box });
+  // 입체 분석 도구가 아직 준비 중이면 기다린다. 못 불러왔으면 입체 없이 2D 분석만 한다.
+  const w3ok = !!(await w3Ready);
+  if (st.aborting) return reset();
+  st.use3d = w3ok; st.w3state = w3ok ? 'ok' : 'noinit'; st.done3 = 0;
+  st.w3 = new Float32Array(n * 99); st.v3 = new Float32Array(n * 33); st.has3 = new Uint8Array(n); st.win3 = new Float32Array(n * 3);
+  worker.postMessage({ type: 'begin', box: st.box, run: st.runId, n, with3d: w3ok });
   const finished = new Promise((res) => { runResolve = res; });
   st.t0 = performance.now();
   try {
     for (let i = 0; i < n && !st.aborting; i++) {
-      while (inflight >= 2 && !st.aborting) await new Promise((r) => { inflightWake = r; });
+      // 2D 쪽은 한 번에 2장까지, 입체 쪽이 너무 뒤처지면(14장 넘게) 기다린다
+      while ((inflight >= 2 || (st.use3d && i - st.done3 > 14)) && !st.aborting) await new Promise((r) => { inflightWake = r; });
       if (st.aborting) break;
       await st.seeker.seek(i);
       const bmp = await frameBitmap(v);
@@ -251,7 +331,10 @@ async function analyze() {
   else if (runDone >= n) outcome = 'done';
   runResolve = null;
   st.stats.wallMs = performance.now() - st.t0;
-  if (outcome === 'done') { prepareView(); screen('view'); show(0); }
+  if (outcome === 'done') {
+    prepareView(); $('loaded').hidden = true; screen('view'); updateSaveNote(); show(0);
+    if (!USE3D) remember();
+  }
   else if (outcome === 'error') { startError('분석하다가 멈췄어요. 같은 영상을 다시 골라 주세요. 계속 안 되면 다른 브라우저(크롬·사파리)로 열어 주세요.'); }
   else reset();
 }
@@ -442,6 +525,7 @@ function update() {
   $('rFrame').textContent = (f + 1) + ' / ' + st.n + '장';
   $('rTime').textContent = (f / st.fps).toFixed(3) + '초' + (st.lostFlags[f] ? ' · 선수를 못 찾은 장면' : '');
   renderTable(); renderNow(); moveCursor($('chart'));
+  if (st.mode3d) showPose3d();
 }
 function show(f) { // 바로 화면 숫자를 바꾸고, 영상 그림은 준비되는 대로 그린다. 그려질 때 풀리는 약속을 돌려준다.
   st.frame = Math.max(0, Math.min(st.n - 1, f));
@@ -472,9 +556,166 @@ $('seek').oninput = (e) => { stop(); show(+e.target.value); };
 document.querySelectorAll('.speed .chip').forEach((b) => b.onclick = () => {
   st.speed = +b.dataset.sp;
   document.querySelectorAll('.speed .chip').forEach((x) => x.setAttribute('aria-pressed', x === b));
+  updateSaveNote();
 });
+
+// ── 이 기기에 기억한 결과 ──
+async function remember() {   // 분석이 끝나면 저절로. 실패해도 화면은 그대로
+  if (!st.fileKey) return;
+  st.savedBytes = await saveResult(st.fileKey, { n: st.n, vw: st.vw, vh: st.vh, fps: st.fps, dur: st.dur, timing: st.timing, box: st.box, lost: st.lost, kp: st.kp, sc: st.sc, lostFlags: st.lostFlags });
+}
+async function refreshMem() {
+  const c = await countResults();
+  $('mem').hidden = c === 0;
+  $('memCount').textContent = `이 기기에 기억한 분석 결과 ${c}개`;
+}
+let forgetTimer = 0;
+const FORGET = '기억한 결과 지우기';
+$('btnForget').onclick = async () => {
+  if ($('btnForget').textContent === FORGET) {   // 첫 번째: 확인 문구로 바꾸고 몇 초 뒤 되돌린다
+    $('btnForget').textContent = '정말 지울까요? 한 번 더 눌러 주세요';
+    forgetTimer = setTimeout(() => { $('btnForget').textContent = FORGET; }, 4000);
+    return;
+  }
+  clearTimeout(forgetTimer); $('btnForget').textContent = FORGET;
+  await clearResults(); refreshMem();
+};
+refreshMem();
+
+// ── 저장: 이 장면 사진 · 점·선 영상 ──
+const speedName = () => document.querySelector('.speed .chip[aria-pressed="true"]').textContent.trim();
+function updateSaveNote() { $('saveNote').textContent = `지금 고른 재생 속도(${speedName()})로 저장돼요.`; }
+const saveMsg = (t) => { $('saveMsg').textContent = t || ''; };
+// 지금 장면이 무대에 다 그려질 때까지 기다린다
+const settled = () => new Promise((r) => { if (!busy && want === null) r(); else waiters2.push(r); });
+const outcomeText = { shared: '공유했어요.', downloaded: '내려받았어요.', dismissed: '' };
+
+$('btnPhoto').onclick = async () => {
+  if (st.exporting || !st.wins) return;
+  saveMsg('');
+  try {
+    await settled();
+    const name = `움직임분석-장면-${String(st.frame + 1).padStart(4, '0')}.png`;
+    const o = await deliver(await canvasPng(cv), name, 'image/png');
+    saveMsg(o === 'dismissed' ? '' : '사진을 ' + outcomeText[o]);
+  } catch (err) { console.warn('사진 저장 실패:', err.message); saveMsg('사진을 저장하지 못했어요. 다시 눌러 주세요.'); }
+};
+
+const NO_VIDEO = '이 브라우저에서는 영상으로 저장할 수 없어요. 크롬이나 사파리 최신판으로 열어 주세요.';
+let expAbort = false, expResult = null;
+function expShow(mode, title, msg) {   // mode: run | done | end
+  $('exp').hidden = false; $('expTitle').textContent = title; $('expMsg').textContent = msg || '';
+  $('btnExpCancel').hidden = mode !== 'run'; $('btnExpSave').hidden = mode !== 'done'; $('btnExpClose').hidden = mode === 'run';
+}
+function lockView(on) {
+  st.exporting = on; app.dataset.busy = on ? '1' : '0';
+  for (const id of ['transport', 'colRight', 'btnOther', 'btnPhoto', 'btnVideo', 'btnRedo']) $(id).inert = on;
+}
+function expProgress(d, n) {
+  $('expCount').innerHTML = `${d}<small>/ ${n}장 만들었어요</small>`;
+  $('expFill').style.width = (d / n * 100) + '%'; $('expBar').setAttribute('aria-valuenow', Math.round(d / n * 100));
+}
+$('btnExpCancel').onclick = () => { expAbort = true; };
+$('btnExpClose').onclick = () => { $('exp').hidden = true; expResult = null; };
+$('btnExpSave').onclick = async () => {   // 사파리는 누른 직후에만 공유를 받아 줘서, 다 만든 뒤 한 번 더 누르게 한다
+  if (!expResult) return;
+  const r = expResult;
+  try {
+    const o = await deliver(r.blob, r.name, r.type);
+    if (o === 'dismissed') return;
+    $('exp').hidden = true; expResult = null; saveMsg('영상을 ' + outcomeText[o]);
+  } catch (err) { console.warn('영상 내보내기 실패:', err.message); expShow('done', '다 만들었어요', '저장하지 못했어요. 한 번 더 눌러 주세요.'); }
+};
+
+$('btnVideo').onclick = async () => {
+  if (st.exporting || !st.wins) return;
+  saveMsg(''); expResult = null; expAbort = false;
+  const n = st.n, speed = st.speed, back = st.frame, label = speedName().replace(/\s/g, '');
+  stop(); playToken++;
+  lockView(true);
+  const route = await pickRoute(cv.width, cv.height, params.get('export'), st.fps, speed);
+  if (!route) { expShow('end', '영상으로 저장할 수 없어요', NO_VIDEO); lockView(false); return; }
+  await settled();
+  expProgress(0, n);
+  expShow('run', '영상을 만들고 있어요', route.kind === 'recorder'
+    ? '이 브라우저에서는 화면을 실시간으로 녹화해서 만들어요. 시간이 더 걸리고, 장면이 빠지거나 길이가 조금 달라질 수 있어요. 이 화면을 닫지 말아 주세요.'
+    : '이 화면을 닫지 말아 주세요. 다른 조작은 끝날 때까지 잠겨요.');
+  try {
+    const r = await makeVideo(route, {
+      cv, n, fps: st.fps, speed, aborted: () => expAbort, onProgress: (d) => expProgress(d, n),
+      renderFrame: async (i) => { await st.seeker.seek(i); await draw(i); },
+    });
+    if (!r) expShow('end', '영상 만들기를 그만뒀어요', '');
+    else {
+      expResult = { blob: r.blob, type: r.type, name: `움직임분석-${label}.${r.ext}` };
+      expShow('done', '다 만들었어요', `${n}장 · 파일 크기 ${(r.blob.size / 1048576).toFixed(1)}MB. 아래 「저장하기」를 눌러 주세요.`);
+    }
+  } catch (err) {
+    console.warn('영상 만들기 실패:', err && err.message);
+    expShow('end', '영상을 만들다가 멈췄어요', '다시 눌러 보세요. 계속 안 되면 크롬이나 사파리 최신판으로 열어 주세요.');
+  }
+  lockView(false);
+  if (st.vid) show(Math.min(back, st.n - 1));   // 보던 장면으로 돌아온다
+};
+// ── 입체로 돌려 보기 ──
+// three.js는 처음 누를 때 불러온다(영상 보기만 쓰는 사람은 받지 않는다). 못 불러오거나 WebGL이 없어도 영상·표·그래프는 그대로 쓴다.
+let v3d = null, v3dState = 'none';   // none | loading | ok | fail
+function pose3d(f) {
+  if (!st.has3 || !st.has3[f]) return null;
+  return { world: st.w3.subarray(f * 99, f * 99 + 99), vis: st.v3.subarray(f * 33, f * 33 + 33) };
+}
+function say3d(text) { const m = $('msg3d'); m.textContent = text || ''; m.classList.toggle('on', !!text); }
+function showPose3d() {
+  if (v3dState === 'fail') return say3d('이 기기에서는 입체 화면을 그릴 수 없어요. 영상과 각도 표는 그대로 쓸 수 있어요.');
+  if (v3dState !== 'ok') return;
+  const p = pose3d(st.frame);
+  v3d.setFrame(st.frame, p);
+  say3d(p ? '' : st.w3state === 'noinit' ? '입체 분석 도구를 불러오지 못했어요. 영상과 각도 표는 그대로 쓸 수 있어요.'
+    : st.w3state === 'lost' ? '입체 분석이 중간에 멈춰서 이 장면은 입체로 만들지 못했어요.' : '이 장면은 입체로 만들지 못했어요.');
+}
+function lookPreset(name) {
+  document.querySelectorAll('#dirs .chip').forEach((b) => b.setAttribute('aria-pressed', b.dataset.look === name));
+  if (v3d) v3d.look(name);
+}
+async function set3d(on) {
+  if (on === st.mode3d) return;
+  st.mode3d = on;
+  app.dataset.mode = on ? '3d' : 'video';
+  $('stage').classList.toggle('three', on);
+  $('tVideo').setAttribute('aria-pressed', !on); $('t3d').setAttribute('aria-pressed', on);
+  if (!on) { if (v3d) v3d.setActive(false); say3d(''); return; }
+  if (v3dState === 'none') {
+    v3dState = 'loading';
+    try {
+      const m = await import('./view3d.js');
+      v3d = m.createView3d($('stage3d'), { onUserMove: () => document.querySelectorAll('#dirs .chip').forEach((b) => b.setAttribute('aria-pressed', 'false')) });
+      v3dState = 'ok';
+    } catch (err) { console.warn('입체 화면 준비 실패:', err.message); v3dState = 'fail'; }
+  }
+  if (!st.mode3d) return;                                   // 불러오는 사이 영상으로 돌아갔다
+  if (v3d) { lookPreset('camera'); v3d.setActive(true); }
+  showPose3d();
+}
+$('tVideo').onclick = () => set3d(false);
+$('t3d').onclick = () => set3d(true);
+document.querySelectorAll('#dirs .chip').forEach((b) => b.onclick = () => lookPreset(b.dataset.look));
+Object.assign(window.LFC, { view3d: () => v3d, set3d, pose3d, w3: () => ({ info: w3Info, err: w3Err }) });
+
+// ── 시안용: ?demo=golf.mp4 처럼 열면 samples/ 안의 예시 영상을 바로 열고, 선수를 찾으면 분석한 뒤 입체로 보여 준다 ──
+if (params.get('demo')) (async () => {
+  try {
+    const name = params.get('demo').replace(/[^\w.-]/g, '');
+    const r = await fetch('samples/' + name);
+    if (!r.ok) throw new Error('예시 영상 없음 ' + r.status);
+    await loadFile(new File([await r.blob()], name, { type: 'video/mp4' }));
+    if (!st.box || app.dataset.screen !== 'pick') return;      // 선수를 못 찾았으면 짚는 화면에서 멈춘다
+    await analyze();
+    if (app.dataset.screen === 'view' && params.get('view') !== 'video') await set3d(true);
+  } catch (err) { console.warn('예시 영상 열기 실패:', err.message); startError('예시 영상을 열지 못했어요.'); }
+})();
+
 document.addEventListener('keydown', (e) => {
-  if (app.dataset.screen !== 'view' || e.target.tagName === 'INPUT') return;
+  if (app.dataset.screen !== 'view' || e.target.tagName === 'INPUT' || st.exporting) return;
   if (e.key === 'ArrowLeft') { e.preventDefault(); stop(); show(st.frame - 1); }
   if (e.key === 'ArrowRight') { e.preventDefault(); stop(); show(st.frame + 1); }
 });
