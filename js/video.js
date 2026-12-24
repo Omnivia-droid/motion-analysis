@@ -64,17 +64,16 @@ function snapFps(x) {
 }
 
 // 장면이 화면에 올라올 때마다 오는 알림(requestVideoFrameCallback)으로 장면 시각을 읽어 초당 장면 수를 알아낸다.
-export async function probeTiming(v) {
-  if (!('requestVideoFrameCallback' in v)) throw new Error('이 브라우저는 장면 시각을 알려 주지 않음');
+async function watchFrames(v, rate, want) {
   const seen = [];
   v.currentTime = 0;
-  v.playbackRate = 0.5;
+  v.playbackRate = rate;
   await new Promise((resolve) => {
     let done = false;
     const finish = () => { if (!done) { done = true; resolve(); } };
     const cb = (now, meta) => {
       seen.push([meta.mediaTime, meta.presentedFrames]);
-      if (seen.length >= 20 || meta.mediaTime > v.duration - 0.05) return finish();
+      if (seen.length >= want || meta.mediaTime > v.duration - 0.05) return finish();
       v.requestVideoFrameCallback(cb);
     };
     v.requestVideoFrameCallback(cb);
@@ -85,7 +84,11 @@ export async function probeTiming(v) {
   v.playbackRate = 1;
   // 재생을 멈춘 직후 가까운 첫 장면으로 먼저 간다(웹킷 멈춤을 피한다). 그래도 멈추면 다시 불러온다.
   if (!(await go(v, 0, 1500))) await revive(v);
-  if (seen.length < 3) throw new Error('장면 시각을 읽지 못함');
+  return seen;
+}
+
+function rateOf(seen) {
+  if (seen.length < 3) return null;
   // 방법 1: 장면이 하나도 안 빠지고 이어진 쌍의 시각 차이의 가운데값
   const diffs = [];
   for (let i = 1; i < seen.length; i++) if (seen[i][1] - seen[i - 1][1] === 1 && seen[i][0] > seen[i - 1][0]) diffs.push(seen[i][0] - seen[i - 1][0]);
@@ -95,14 +98,54 @@ export async function probeTiming(v) {
     const a = seen[0], b = seen[seen.length - 1];
     est = (b[1] - a[1]) / (b[0] - a[0]);
   }
-  if (!isFinite(est) || est <= 0) throw new Error('초당 장면 수를 계산하지 못함');
-  const fps = snapFps(est);
+  return isFinite(est) && est > 0 ? est : null;
+}
+
+const phaseOf = (first, fps) => { const ph = first - Math.floor(first * fps + 0.01) / fps; return ph < 0.02 / fps ? 0 : ph; };
+
+// 한 시각으로 옮겨 가서 그때 올라온 장면의 시각을 읽는다. 같은 장면이라 새로 안 올라오면 null, 옮기지 못하면 undefined.
+async function seekTime(v, t) {
+  let handle = null;
+  const p = new Promise((res) => { handle = v.requestVideoFrameCallback((now, meta) => res(meta.mediaTime)); });
+  const ok = await go(v, t, 1500);
+  const mt = ok ? await Promise.race([p, sleep(250).then(() => null)]) : null;
+  if (mt == null && v.cancelVideoFrameCallback) v.cancelVideoFrameCallback(handle);
+  return ok ? mt : undefined;
+}
+
+// 틀어 보며 잰 값은 실제보다 성길 수 있다. 슬로 모션처럼 1초에 장면이 많은 영상은 화면이 다 못 보여 주고 건너뛴다
+// (12-24 시험: 크롬은 1초 240장을 120장으로, 웹킷 시험 엔진은 120장·240장을 60장으로 읽어 장면 절반 이상이 빠졌다).
+// 그래서 한 장면 안의 앞쪽(1/4 지점)과 뒤쪽(3/4 지점)으로 옮겨 가 본다. 서로 다른 장면이 나오면 장면이 두 배로 촘촘한 것이다.
+async function twiceAsFine(v, fps, phase) {
+  const k0 = Math.max(1, Math.min(8, Math.floor((v.duration - phase) * fps) - 6));
+  let finer = 0;
+  for (let k = k0; k < k0 + 4; k++) {
+    const a = await seekTime(v, phase + (k + 0.25) / fps);
+    if (a == null) return false; // 장면 알림이 안 오거나 옮기지 못함: 가릴 수 없으니 잰 값을 그대로 쓴다
+    const b = await seekTime(v, phase + (k + 0.75) / fps);
+    if (b === undefined) return false;
+    if (b != null && b - a > 0.25 / fps) finer++;
+  }
+  return finer >= 3;
+}
+
+export async function probeTiming(v) {
+  if (!('requestVideoFrameCallback' in v)) throw new Error('이 브라우저는 장면 시각을 알려 주지 않음');
+  const seen = await watchFrames(v, 0.5, 20);
+  if (seen.length < 3) throw new Error('장면 시각을 읽지 못함');
+  const est = rateOf(seen);
+  if (est == null) throw new Error('초당 장면 수를 계산하지 못함');
+  let fps = snapFps(est);
   const first = seen[0][0];
-  let phase = first - Math.floor(first * fps + 0.01) / fps;
-  if (phase < 0.02 / fps) phase = 0;
+  let doubled = 0;
+  try {
+    while (doubled < 3 && fps * 2 <= 242 && (v.duration - phaseOf(first, fps)) * fps >= 8 && await twiceAsFine(v, fps, phaseOf(first, fps))) { fps = snapFps(fps * 2); doubled++; }
+  } catch (e) { /* 가리다 실패하면 잰 값을 쓴다 */ }
+  if (!(await go(v, 0, 1500))) await revive(v);
+  const phase = phaseOf(first, fps);
   v.playbackRate = 1;
   const n = Math.round((v.duration - phase) * fps);
-  return { fps, phase, n, estimated: est, firstMediaTime: first, samples: seen.length };
+  return { fps, phase, n, estimated: est, firstMediaTime: first, samples: seen.length, doubled };
 }
 
 export function makeSeeker(v, timing, reopen) {
