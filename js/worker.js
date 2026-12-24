@@ -4,6 +4,7 @@
 
 import './netguard.js';
 import { checkData, sample, maxDiff, TOL } from './gpucheck.js';
+import { cellFp, fpDiff } from './fp.js';
 
 const BASE = new URL('../', import.meta.url);
 const IN_W = 192, IN_H = 256;                       // RTMPose 입력
@@ -15,6 +16,41 @@ let ort = null, pose = null, det = null, epName = '', track = null, gpuCheck = n
 let port3d = null;                                  // 입체 일꾼으로 가는 길(worker3d.js). 장면 그림과 선수 위치를 넘긴다.
 const canvas = new OffscreenCanvas(16, 16);
 const cctx = canvas.getContext('2d', { willReadFrequently: true });
+
+// 받은 장면의 한 구역을 작업용 캔버스 왼쪽 위에 잘라 그린다. 이 일꾼에서 장면을 잘라 쓰는 곳은 모두 여기를 거친다.
+// simCrop·badCrop은 시험용: 「영상에서 뜬 그림을 잘라 그리면 엉뚱한 자리가 나오는 기기」를 흉내 내, 방식을 바꾸는 길이 도는지 본다.
+// jsCrop: 색 숫자로 받은 장면조차 캔버스로 잘라 그리면 틀리는 기기에서는, 캔버스를 거치지 않고 숫자에서 바로 잘라 온다(아래 resample).
+let simCrop = 0, badCrop = false, jsCrop = false;
+const crop = (src, sx, sy, sw, sh, dw, dh) => {
+  if (jsCrop && src._px) return cctx.putImageData(resample(src, sx, sy, sw, sh, dw, dh), 0, 0);
+  cctx.drawImage(src, badCrop || simCrop >= 4 ? sx + sw * 0.5 : sx, sy, sw, sh, 0, 0, dw, dh);
+};
+// 색 숫자에서 한 구역을 바로 떠서 원하는 크기로 만든다(이웃한 네 점을 거리만큼 섞는다. 크기가 같으면 그대로 복사가 된다)
+function resample(src, sx, sy, sw, sh, dw, dh) {
+  const p = src._px, W = src.width, H = src.height, out = new ImageData(dw, dh), o = out.data, kx = sw / dw, ky = sh / dh;
+  for (let y = 0; y < dh; y++) {
+    let v = sy + (y + 0.5) * ky - 0.5; v = v < 0 ? 0 : v > H - 1 ? H - 1 : v;
+    const y0 = v | 0, y1 = Math.min(H - 1, y0 + 1), fy = v - y0;
+    for (let x = 0; x < dw; x++) {
+      let u = sx + (x + 0.5) * kx - 0.5; u = u < 0 ? 0 : u > W - 1 ? W - 1 : u;
+      const x0 = u | 0, x1 = Math.min(W - 1, x0 + 1), fx = u - x0;
+      const a = (y0 * W + x0) * 4, b = (y0 * W + x1) * 4, c = (y1 * W + x0) * 4, d = (y1 * W + x1) * 4, i = (y * dw + x) * 4;
+      for (let k = 0; k < 3; k++) o[i + k] = (p[a + k] * (1 - fx) + p[b + k] * fx) * (1 - fy) + (p[c + k] * (1 - fx) + p[d + k] * fx) * fy;   // 반올림은 배열이 알아서 한다
+      o[i + 3] = 255;
+    }
+  }
+  return out;
+}
+
+// 색 숫자로 받은 장면은 이 일꾼의 캔버스에 올려놓고 쓴다. 첫 장면은 따로 간직해 두고 직접 짚을 때 다시 쓴다.
+let pxCv = null, firstCv = null;
+const put = (cv, m) => { cv._px = new Uint8ClampedArray(m.px); cv.getContext('2d', { willReadFrequently: true }).putImageData(new ImageData(cv._px, m.w, m.h), 0, 0); return cv; };
+function srcOf(m) {
+  if (!m.px) return m.bitmap;
+  if (!pxCv || pxCv.width !== m.w || pxCv.height !== m.h) pxCv = new OffscreenCanvas(m.w, m.h);
+  return put(pxCv, m);
+}
+const done = (s) => { if (s && s.close) s.close(); };
 
 async function init(want) {
   const t0 = performance.now();
@@ -77,7 +113,7 @@ function poseInput(bmp, box) {
   const rw = Math.max(1, rx1 - rx0), rh = Math.max(1, ry1 - ry0);
   canvas.width = rw; canvas.height = rh;
   cctx.clearRect(0, 0, rw, rh);
-  cctx.drawImage(bmp, rx0, ry0, rw, rh, 0, 0, rw, rh);
+  crop(bmp, rx0, ry0, rw, rh, rw, rh);
   const px = cctx.getImageData(0, 0, rw, rh).data;
   const plane = IN_W * IN_H, out = new Float32Array(3 * plane);
   // cv2.warpAffine(INTER_LINEAR, 바깥은 0)과 같은 계산: 위치는 1/32 칸, 합치기는 정수, 결과는 0~255 정수로 반올림
@@ -150,7 +186,13 @@ function gridFp(bmp) {
   }
   return out;
 }
-const fpDiff = (a, b) => a.reduce((s, v, i) => s + Math.abs(v - b[i]), 0) / a.length;
+// 잘라 보기 지문: 그림의 한 구역을 크기 그대로 잘라 그린 뒤 칸마다 평균 밝기를 낸다. 화면 쪽이 색 숫자에서 바로 낸 값과 같아야 한다.
+function regionFp(bmp, sx, sy, side) {
+  canvas.width = side; canvas.height = side;
+  cctx.clearRect(0, 0, side, side);
+  crop(bmp, sx, sy, side, side, side, side);
+  return cellFp(cctx.getImageData(0, 0, side, side).data, side, 0, 0, side);
+}
 
 // 그림의 한 구역(sx, sy에서 가로 sw, 세로 sh)을 사람 찾기 크기로 줄이거나 키워 넣고, 찾은 상자를 전체 그림 좌표로 돌려준다
 async function detectRegion(bmp, sx, sy, sw, sh) {
@@ -159,7 +201,7 @@ async function detectRegion(bmp, sx, sy, sw, sh) {
   canvas.width = DET; canvas.height = DET;
   cctx.fillStyle = 'rgb(114,114,114)'; cctx.fillRect(0, 0, DET, DET);
   cctx.imageSmoothingQuality = 'low';
-  cctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, rw, rh);
+  crop(bmp, sx, sy, sw, sh, rw, rh);
   const px = cctx.getImageData(0, 0, DET, DET).data, plane = DET * DET, out = new Float32Array(3 * plane);
   for (let i = 0; i < plane; i++) { out[i] = px[i * 4 + 2]; out[plane + i] = px[i * 4 + 1]; out[2 * plane + i] = px[i * 4]; } // BGR, 0~255 그대로
   const res = await det.run({ input: new ort.Tensor('float32', out, [1, 3, DET, DET]) });
@@ -252,32 +294,51 @@ self.onmessage = (e) => {
 };
 
 async function handle(m) {
+  badCrop = !!m.bitmap && (m.mode || 0) < simCrop;
   if (m.type === 'init') {
+    simCrop = +m.simCrop || 0;
     const r = await init(m.ep);
     self.postMessage({ type: 'ready', ...r });
   } else if (m.type === 'detect') {
     const t0 = performance.now();
-    const inputDiff = m.fp ? fpDiff(gridFp(m.bitmap), m.fp) : null;
-    const { boxes, top, fullTop, tiles } = await detect(m.bitmap);
+    const src = m.px ? (firstCv = put(new OffscreenCanvas(m.w, m.h), m)) : m.bitmap;
+    const inputDiff = m.fp ? fpDiff(gridFp(src), m.fp) : null;
+    // 받은 색 숫자에서 바로 낸 지문(기준)과 캔버스로 잘라 그려 낸 지문을 견준다. 다르면 이 기기에서는 캔버스로 자르지 않는다.
+    let cropDiff = null;
+    if (m.regions && src._px) {
+      const far = () => Math.max(...m.regions.map((r) => fpDiff(regionFp(src, r[0], r[1], r[2]), cellFp(src._px, src.width, r[0], r[1], r[2]))));
+      jsCrop = false; cropDiff = far();
+      if (cropDiff > 5) { jsCrop = true; cropDiff = [cropDiff, far()]; }
+    }
+    const { boxes, top, fullTop, tiles } = await detect(src);
     // 찾은 상자마다(점수 높은 순으로 8개까지) 자세를 한 번 재 본다. 가방·기구나 몸이 잘린 구경꾼은 자세 점수가 낮다.
     // 상자 끝에 [자세 평균 점수, 믿을 만한 점 개수]를 붙여 보내고, 누구를 고를지는 화면이 정한다.
     for (const bx of boxes.slice(0, 8)) {
-      const r = await runPose(m.bitmap, bx.slice(0, 4));
+      const r = await runPose(src, bx.slice(0, 4));
       bx.push(+body17(r.sc).toFixed(3), r.sc.reduce((a, v) => a + (v > GOOD ? 1 : 0), 0));
     }
-    m.bitmap.close();
-    self.postMessage({ type: 'detected', boxes, top, fullTop, tiles, inputDiff, ms: performance.now() - t0 });
+    if (src !== firstCv) done(src);
+    self.postMessage({ type: 'detected', boxes, top, fullTop, tiles, inputDiff, cropDiff, jsCrop, ms: performance.now() - t0 });
+  } else if (m.type === 'croptest') {
+    // 분석 때 쓸 방식으로 뜬 장면을 받아, 전체로 본 지문과 잘라 본 지문을 돌려준다. 맞는지는 화면이 견준다.
+    const src = srcOf(m);
+    const inputDiff = m.fp ? fpDiff(gridFp(src), m.fp) : null;
+    const fps = m.regions.map((r) => regionFp(src, r[0], r[1], r[2]));
+    done(src);
+    self.postMessage({ type: 'croptested', fps, inputDiff });
   } else if (m.type === 'probe') {
     const t0 = performance.now();
-    const r = await probe(m.bitmap, m.x, m.y);
-    m.bitmap.close();
+    const src = m.bitmap || firstCv;            // 그림을 따로 안 보내면 간직해 둔 첫 장면에서 찾는다
+    if (!src) throw new Error('첫 장면이 없음');
+    const r = await probe(src, m.x, m.y);
+    if (src !== firstCv) done(src);
     self.postMessage({ type: 'probed', ...r, ms: performance.now() - t0 });
   } else if (m.type === 'begin') {
     track = { box: m.box.slice(0, 4), lost: 0, with3d: !!(m.with3d && port3d) };
     if (track.with3d) port3d.postMessage({ type: 'begin', run: m.run, n: m.n, box: track.box });
   } else if (m.type === 'frame') {
-    const bmp = m.bitmap;
-    if (!track) { bmp.close(); self.postMessage({ type: 'frame', i: m.i, run: m.run, skipped: true }); return; }
+    if (!track) { done(m.bitmap); self.postMessage({ type: 'frame', i: m.i, run: m.run, skipped: true }); return; }
+    const bmp = srcOf(m);
     const t0 = performance.now();
     const tr = track;                           // 계산하는 사이 「그만두기」가 와도 이 장면은 끝까지 마무리한다
     const used = tr.box.slice();
@@ -286,8 +347,8 @@ async function handle(m) {
     const nb = nextBox(r.kp, r.sc, bw, bh, 0.25);
     let lost = false;
     if (nb) tr.box = nb; else { lost = true; tr.lost++; }
-    if (tr.with3d) port3d.postMessage({ type: 'frame', i: m.i, run: m.run, raw: rawWindow(r.kp, r.sc), bmp }, [bmp]);   // 그림은 입체 일꾼이 닫는다
-    else bmp.close();
+    if (tr.with3d) { const b3 = bmp.close ? bmp : await createImageBitmap(bmp); port3d.postMessage({ type: 'frame', i: m.i, run: m.run, raw: rawWindow(r.kp, r.sc), bmp: b3 }, [b3]); }   // 그림은 입체 일꾼이 닫는다
+    else done(bmp);
     self.postMessage({ type: 'frame', i: m.i, run: m.run, kp: r.kp, sc: r.sc, lost, box: used, ms: performance.now() - t0 }, [r.kp.buffer, r.sc.buffer]);
   }
 }

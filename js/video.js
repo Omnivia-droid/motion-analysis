@@ -185,8 +185,9 @@ function testVideoFrame(v) {
 }
 
 // 지금 화면에 있는 장면을 일꾼에게 넘길 그림으로 만든다. VideoFrame은 복사 없이 넘어가서 빠르다(못 믿는 브라우저는 ImageBitmap).
-// 장면 그림을 뜨는 방식. 0: 기기에 맞는 가장 빠른 길(VideoFrame 또는 ImageBitmap) · 1: ImageBitmap만 · 2: 화면에 그리듯 캔버스에 한 번 그린 뒤 뜬다(가장 느리지만 화면에 보이는 그림과 같다)
-let frameMode = 0, copyCanvas = null;
+// 장면 그림을 뜨는 방식. 0: 기기에 맞는 가장 빠른 길(VideoFrame 또는 ImageBitmap) · 1: ImageBitmap만 · 2: 화면에 그리듯 캔버스에 한 번 그린 뒤 뜬다
+// 3: 색 숫자로 읽어서 넘긴다(가장 느리지만 화면에 보이는 그림 그대로다. 일꾼에게만 쓰고, 화면에 그릴 때는 2와 같다)
+let frameMode = 0, copyCanvas = null, pxCanvas = null;
 export function setFrameMode(n) { frameMode = n; }
 export function getFrameMode() { return frameMode; }
 export async function frameBitmap(v) {
@@ -203,4 +204,29 @@ export async function frameBitmap(v) {
   if (copyCanvas.width !== v.videoWidth || copyCanvas.height !== v.videoHeight) { copyCanvas.width = v.videoWidth; copyCanvas.height = v.videoHeight; }
   copyCanvas.getContext('2d').drawImage(v, 0, 0);
   return createImageBitmap(copyCanvas);
+}
+
+// 지금 장면을 색 숫자(RGBA)로 읽는다. 선수 고르는 화면에 첫 장면을 보여 줄 때와 같은 방법(그림 전체를 한 번에 그리기)만 쓴다.
+// 세로로 돌려 보라는 정보가 든 영상을 「잘라 그릴 때」 엉뚱한 자리가 나오는 기기가 있어(12-24 갤럭시), 잘라 그리기를 타지 않는 길을 따로 둔다.
+export async function framePixels(v) {
+  const W = v.videoWidth, H = v.videoHeight;
+  if (!pxCanvas) pxCanvas = document.createElement('canvas');
+  if (pxCanvas.width !== W || pxCanvas.height !== H) { pxCanvas.width = W; pxCanvas.height = H; }
+  const x = pxCanvas.getContext('2d', { willReadFrequently: true });
+  let src = null;
+  try {
+    if (videoFrameOk === null) videoFrameOk = testVideoFrame(v);
+    src = videoFrameOk ? new VideoFrame(v) : await createImageBitmap(v);
+  } catch (e) { src = null; }
+  x.drawImage(src || v, 0, 0, W, H);
+  if (src) src.close();
+  return x.getImageData(0, 0, W, H);
+}
+export function pixelCanvas() { return pxCanvas; }   // 방금 framePixels가 그린 그림(다음에 부르면 덮어쓴다)
+
+// 일꾼에게 넘길 장면: 방식 0~2는 그림(ImageBitmap·VideoFrame), 방식 3은 색 숫자
+export async function frameForWorker(v) {
+  if (frameMode >= 3) { const im = await framePixels(v); return { msg: { px: im.data.buffer, w: im.width, h: im.height }, transfer: [im.data.buffer] }; }
+  const bitmap = await frameBitmap(v);
+  return { msg: { bitmap }, transfer: [bitmap] };
 }

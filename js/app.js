@@ -3,7 +3,8 @@
 import './netguard.js';
 import { fileKey, loadResult, saveResult, countResults, clearResults } from './save.js';
 import { deliver, canvasPng, pickRoute, makeVideo } from './export.js';
-import { openVideo, probeTiming, makeSeeker, fitEnd, frameBitmap, setFrameMode, getFrameMode, frameSource } from './video.js';
+import { openVideo, probeTiming, makeSeeker, fitEnd, frameBitmap, framePixels, pixelCanvas, frameForWorker, setFrameMode, getFrameMode, frameSource } from './video.js';
+import { cellFp, fpDiff, cropRegions } from './fp.js';
 
 const $ = (id) => document.getElementById(id);
 const app = $('app'), cv = $('cv'), ctx = cv.getContext('2d');
@@ -23,14 +24,14 @@ worker.onmessage = (e) => {
   else if (m.type === 'ep') { if (workerInfo) workerInfo.ep = m.ep; diag.switched = true; }
   else if (m.type === 'error') {
     workerErr = m.message;
-    const key = { detect: 'detected', probe: 'probed' }[m.where];
+    const key = { detect: 'detected', probe: 'probed', croptest: 'croptested' }[m.where];
     if (key && waiters[key]) { waiters[key].rej(new Error(m.message)); delete waiters[key]; }
     if (m.where === 'init') worker._ready(null);
     if (m.where === 'frame') failRun(m.message);
   } else if (waiters[m.type]) { waiters[m.type].res(m); delete waiters[m.type]; }
 };
 worker.onerror = (e) => { workerErr = e.message; worker._ready(null); };
-worker.postMessage({ type: 'init', ep: params.get('ep') || 'auto' });
+worker.postMessage({ type: 'init', ep: params.get('ep') || 'auto', simCrop: +params.get('simcrop') || 0 });   // simcrop: 시험용(worker.js 참고)
 
 // ── 입체 일꾼 (미디어파이프 세계 좌표). 몸의 점 일꾼과 따로 돌고, 장면 그림은 두 일꾼이 직접 주고받는다 ──
 // 12-24: 지도자 의견으로 입체 보기는 넣지 않기로 했다. 기본은 끔 — 입체 일꾼을 만들지 않아 도구(45MB)도 받지 않는다.
@@ -62,7 +63,8 @@ if (params.get('fm')) setFrameMode(+params.get('fm') || 0);   // 시험용: 장�
 function showDiag() {
   const w = workerInfo || {}, g = w.gpuCheck, L = [];
   L.push('계산: ' + (w.ep === 'webgpu' ? '그래픽(WebGPU)' : w.ep === 'wasm' ? '기본(wasm)' : '준비 안 됨') + (g ? ' · 자가 시험 ' + (g.ok ? '통과' : '실패 → 기본으로 바꿈') + (g.diff != null ? ' (' + (+g.diff).toPrecision(2) + ')' : '') + (g.why ? ' ' + g.why : '') : '') + (diag.switched ? ' · 도중에 기본으로 바꿈' : ''));
-  L.push('장면 그림: 방식 ' + getFrameMode() + (getFrameMode() === 0 ? '(' + frameSource() + ')' : '') + (diag.inputDiff != null ? ' · 화면과 차이 ' + diag.inputDiff.toFixed(1) : ''));
+  L.push('장면 그림: 방식 ' + getFrameMode() + (getFrameMode() === 0 ? '(' + frameSource() + ')' : getFrameMode() >= 3 ? '(색 숫자)' : '') + (diag.inputDiff != null ? ' · 화면과 차이 ' + diag.inputDiff.toFixed(1) : ''));
+  if (diag.crop) L.push('잘라 본 그림 차이: ' + diag.crop.map((c) => '방식' + c[0] + ' ' + c[1].toFixed(1)).join(' → ') + (diag.firstCrop != null ? ' · 첫 장면 ' + (Array.isArray(diag.firstCrop) ? diag.firstCrop[0].toFixed(1) + ' → 숫자에서 바로 자르기 ' + diag.firstCrop[1].toFixed(1) : diag.firstCrop.toFixed(1)) : ''));
   if (diag.top) L.push('자동 찾기 점수: ' + (diag.top.length ? diag.top.join(', ') : '없음') + (diag.fullTop != null ? ' · 나누기 전 ' + diag.fullTop + ' · 구역 ' + diag.tiles : ''));
   if (diag.cands && diag.cands.length) L.push('후보(사람 점수/자세 점수): ' + diag.cands.join(', '));
   if (diag.tries) L.push('직접 짚기: ' + diag.tries.map((t) => t.frac + '→' + t.mean + '(' + t.good + ')').join(' '));
@@ -211,21 +213,34 @@ async function showFirstFrame() {
   await st.seeker.seek(0);
   pickCv.width = 540; pickCv.height = Math.round(540 * st.vh / st.vw);
   firstCanvas = document.createElement('canvas'); firstCanvas.width = pickCv.width; firstCanvas.height = pickCv.height;
-  { const fb = await frameBitmap(v); firstCanvas.getContext('2d').drawImage(fb, 0, 0, pickCv.width, pickCv.height); fb.close(); }
+  // 첫 장면을 색 숫자로 읽는다. 화면에 보여 주는 그림도, 선수를 찾을 그림도 이 숫자 하나에서 나온다(보이는 것과 분석하는 것이 같다).
+  const im = await framePixels(v);
+  firstCanvas.getContext('2d').drawImage(pixelCanvas(), 0, 0, pickCv.width, pickCv.height);
   drawPick(null);
   const r = await workerReady;
   if (!r) return setPick('fail');
-  // 화면에 보이는 첫 장면과 일꾼이 받은 그림이 같은지 지문으로 확인하고, 다르면 그림 뜨는 방식을 바꿔 다시 한다
-  const fp = gridFp(firstCanvas);
+  const fp = gridFp(firstCanvas), regs = cropRegions(im.width, im.height);
+  const ref = regs.map(([x, y, s]) => cellFp(im.data, im.width, x, y, s));
+  const worst = (fps) => Math.max(...fps.map((f, k) => fpDiff(f, ref[k])));
+  // 선수 찾기는 첫 장면의 색 숫자를 그대로 넘겨서 한다(일꾼이 간직해 두고, 직접 짚을 때도 그 그림에서 찾는다)
   let d;
+  worker.postMessage({ type: 'detect', px: im.data.buffer, w: im.width, h: im.height, fp, regions: regs }, [im.data.buffer]);
+  try { d = await expect('detected'); } catch (e) { return setPick('fail'); }
+  diag.firstCrop = d.cropDiff;
+  diag.top = d.top; diag.fullTop = d.fullTop; diag.tiles = d.tiles; diag.cands = d.boxes.slice(0, 8).map((b) => (+b[4]).toFixed(2) + '/' + (b[5] != null ? (+b[5]).toFixed(2) + '(' + b[6] + ')' : '-'));
+  // 분석 때 장면을 넘길 방식 고르기: 일꾼이 받은 그림을 전체로 봐도, 잘라 봐도 화면 그림과 같아야 한다. 다르면 다음 방식으로 바꿔 다시 본다.
+  // 12-24 갤럭시에서 선수를 못 찾았다: 전체로 본 지문은 같았는데(차이 1.4) 잘라 쓴 그림이 달랐던 것으로 보인다(폰에서 직접 확인하지는 못함). 그래서 잘라 본 것까지 견준다.
+  const failBelow = +params.get('fptest') ? Math.max(2, +params.get('fptest')) : 0;   // fptest: 시험용 — 앞쪽 방식을 틀린 것으로 치고 방식을 바꾸는 길을 돌려 본다
+  diag.crop = [];
   for (;;) {
-    const bmp = await frameBitmap(v);
-    const sendFp = params.get('fptest') && getFrameMode() < 2 ? fp.map((x) => 255 - x) : fp;   // fptest: 시험용 — 그림이 틀린 것으로 치고 방식을 바꾸는 길을 돌려 본다
-    worker.postMessage({ type: 'detect', bitmap: bmp, fp: sendFp }, [bmp]);
-    try { d = await expect('detected'); } catch (e) { return setPick('fail'); }
-    diag.inputDiff = d.inputDiff; diag.top = d.top; diag.fullTop = d.fullTop; diag.tiles = d.tiles; diag.cands = d.boxes.slice(0, 8).map((b) => (+b[4]).toFixed(2) + '/' + (b[5] != null ? (+b[5]).toFixed(2) + '(' + b[6] + ')' : '-'));
-    if (!(d.inputDiff > 12) || getFrameMode() >= 2) break;
-    setFrameMode(getFrameMode() + 1);
+    const mode = getFrameMode(), fr = await frameForWorker(v);
+    worker.postMessage({ type: 'croptest', ...fr.msg, mode, fp, regions: regs }, fr.transfer);
+    let t;
+    try { t = await expect('croptested'); } catch (e) { return setPick('fail'); }
+    const cd = mode < failBelow ? 99 : worst(t.fps);
+    diag.crop.push([mode, cd]); diag.inputDiff = t.inputDiff;
+    if ((cd <= 5 && !(t.inputDiff > 12)) || mode >= 3) break;
+    setFrameMode(mode + 1);
   }
   st.detect = d;
   if (!d.boxes.length) return setPick('none');
@@ -249,8 +264,7 @@ $('pickImg').addEventListener('click', async (e) => {
   const x = (e.clientX - r.left) / r.width * st.vw, y = (e.clientY - r.top) / r.height * st.vh;
   pickBusy = true; const tok = ++pickToken;
   setPick('busy'); pickBox.style.display = 'none';
-  const bmp = await frameBitmap(st.vid.video);
-  worker.postMessage({ type: 'probe', bitmap: bmp, x, y }, [bmp]);
+  worker.postMessage({ type: 'probe', x, y });   // 일꾼이 간직한 첫 장면(화면에 보이는 그림과 같은 것)에서 찾는다
   let p;
   try { p = await expect('probed'); } catch (err) { pickBusy = false; return setPick('fail'); }
   pickBusy = false;
@@ -320,9 +334,9 @@ async function analyze() {
       while ((inflight >= 2 || (st.use3d && i - st.done3 > 14)) && !st.aborting) await new Promise((r) => { inflightWake = r; });
       if (st.aborting) break;
       await st.seeker.seek(i);
-      const bmp = await frameBitmap(v);
+      const fr = await frameForWorker(v);
       inflight++;
-      worker.postMessage({ type: 'frame', i, run: st.runId, bitmap: bmp }, [bmp]);
+      worker.postMessage({ type: 'frame', i, run: st.runId, mode: getFrameMode(), ...fr.msg }, fr.transfer);
     }
   } catch (err) { failRun(err.message); }
   let outcome = 'aborted';
