@@ -92,7 +92,15 @@ function screen(v) {
   $('btnOther').style.display = v === 'view' ? '' : 'none';
   if (v !== 'view') { stop(); $('meta').textContent = ''; }
 }
-function startError(msg) { $('startErr').textContent = msg; screen('start'); }
+// why: 어느 단계에서 왜 막혔는지. 화면 사진 한 장으로 원인을 가릴 수 있게 오류 글 아래에 작게 적는다(영상 그림·파일 이름은 넣지 않는다).
+function startError(msg, why) { $('startErr').textContent = msg; $('startWhy').textContent = why ? '알려 줄 정보: ' + why : ''; screen('start'); }
+function deviceBrief() {
+  const u = navigator.userAgent;
+  const dev = /iPhone/.test(u) ? '아이폰' : /iPad/.test(u) ? '아이패드' : /Android/.test(u) ? '안드로이드' : /Macintosh/.test(u) ? '맥' : /Windows/.test(u) ? '윈도우' : '기타';
+  const os = (u.match(/(?:iPhone OS|CPU OS|Android|Mac OS X) ([\d_.]+)/) || [])[1];
+  const app = /KAKAOTALK/i.test(u) ? '카카오톡 안' : /NAVER/i.test(u) ? '네이버 앱 안' : /Instagram|FBAN|FBAV/i.test(u) ? '인스타·페이스북 안' : /CriOS/.test(u) ? '크롬' : /SamsungBrowser/.test(u) ? '삼성 인터넷' : /Edg/.test(u) ? '엣지' : /Chrome/.test(u) ? '크롬' : /Safari/.test(u) ? '사파리' : '기타 브라우저';
+  return dev + (os ? ' ' + os.replace(/_/g, '.') : '') + ' · ' + app;
+}
 
 // ── ① 영상 고르기 ──
 $('btnUpload').onclick = () => $('file').click();
@@ -107,7 +115,7 @@ function reset() {
   Object.assign(st, { fileKey: null, restored: false, vid: null, timing: null, seeker: null, n: 0, box: null, kp: null, sc: null, lostFlags: null, lost: 0, wins: null, series: null, frame: 0, aborting: false, stats: { frameMs: [], wallMs: 0, ms3: [] }, use3d: false, w3: null, v3: null, has3: null, win3: null, done3: 0 });
   set3d(false);
   $('loaded').hidden = true; $('saveMsg').textContent = '';
-  $('startErr').textContent = '';
+  $('startErr').textContent = ''; $('startWhy').textContent = '';
   screen('start');
 }
 
@@ -116,17 +124,22 @@ const OPEN_ERR = '이 영상은 이 브라우저에서 열 수 없어요. 원본
 async function loadFile(file) {
   reset();
   let found = null;
+  let stage = '영상 열기';
+  const t0 = performance.now();
   screen('pick');
   setPick('wait');
   try {
     const vid = await openVideo(file);
     st.vid = vid;
     st.vw = vid.video.videoWidth; st.vh = vid.video.videoHeight; st.dur = vid.video.duration;
+    stage = '1초 장면 수 재기';
     st.timing = await probeTiming(vid.video);
     st.fps = st.timing.fps;
     st.seeker = makeSeeker(vid.video, st.timing, vid.reopen);
+    stage = '끝 장면 찾기';
     st.n = await fitEnd(st.seeker, st.timing);
     if (st.n < 2) throw new Error('장면이 너무 적음');
+    stage = '기억한 결과 찾기';
     // 전에 분석한 같은 영상이면 선수 짚기·분석을 건너뛴다(내용으로 가린다. USE3D일 땐 입체 값이 없어 쓰지 않는다)
     if (!USE3D) {
       st.fileKey = await fileKey(file);
@@ -135,8 +148,11 @@ async function loadFile(file) {
     }
   } catch (err) {
     console.warn('영상 열기 실패:', err.message);
+    const facts = st.vid ? ` · ${st.vw}×${st.vh} · 길이 ${(+st.dur).toFixed(1)}초 · ${st.vid.openInfo.how}` : '';
+    const kind = (file.type || '종류 모름') + ' ' + (file.size / 1048576).toFixed(1) + 'MB';
+    const why = `${stage}에서 멈춤 · ${err.message}${facts} · ${((performance.now() - t0) / 1000).toFixed(1)}초 걸림 · ${kind} · ${deviceBrief()}`;
     if (st.vid) { st.vid.dispose(); st.vid = null; }
-    return startError(OPEN_ERR);
+    return startError(OPEN_ERR, why);
   }
   if (found) return restore(found);
   await showFirstFrame();

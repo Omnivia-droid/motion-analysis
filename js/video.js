@@ -16,13 +16,36 @@ export async function openVideo(file) {
   v.setAttribute('aria-hidden', 'true');
   let url = URL.createObjectURL(file);
   document.body.appendChild(v);
-  const fail = (msg) => { v.remove(); URL.revokeObjectURL(url); throw new Error(msg); };
+  const t0 = performance.now();
+  let how = '바로 열림';
+  const ready = once(v, 'loadeddata');
+  const meta = once(v, 'loadedmetadata');
   v.src = url;
-  await Promise.race([
-    once(v, 'loadeddata'),
-    once(v, 'error').then(() => fail('열 수 없는 영상')),
-    sleep(20000).then(() => fail('영상을 여는 데 너무 오래 걸림')),
+  // 아이폰은 재생을 시작하기 전에는 영상 그림을 미리 읽지 않아 「다 읽었다」는 알림(loadeddata)이 안 올 때가 있다.
+  // 그래서 길이·크기만 읽힌 뒤(loadedmetadata) 1.5초 안에 그림이 안 오면 소리 없이 잠깐 틀어 첫 그림을 읽게 한다.
+  const nudge = (async () => {
+    await meta;
+    await Promise.race([ready, sleep(1500)]);
+    if (v.readyState >= 2) return true;
+    how = '잠깐 틀어서 열림';
+    try { await v.play(); } catch (e) { how = '잠깐 틀기 막힘(' + e.name + ')'; }
+    await Promise.race([ready, sleep(4000)]);
+    v.pause();
+    if (v.readyState >= 2) return true;
+    how += ' · 그림 안 옴';
+    return new Promise(() => {});
+  })();
+  // 먼저 끝난 쪽만 쓴다. 예전에는 20초 제한이 영상이 잘 열린 뒤에도 그대로 돌아, 20초가 지나면 영상 요소를 떼고
+  // 주소를 지워 버렸다(웹킷에서 「연 지 20초쯤 지나면 파일을 더 읽지 못한다」던 것의 원인, 12-24 찾음).
+  const why = await Promise.race([
+    ready.then(() => null),
+    nudge.then(() => null),
+    once(v, 'error').then(() => '열 수 없는 영상(오류 ' + (v.error ? v.error.code : '?') + ')'),
+    sleep(20000).then(() => '영상을 여는 데 너무 오래 걸림(준비 ' + v.readyState + ' · ' + how + ')'),
   ]);
+  const fail = (msg) => { v.remove(); URL.revokeObjectURL(url); throw new Error(msg); };
+  if (why) fail(why);
+  const openInfo = { how, ms: Math.round(performance.now() - t0) };
   if (!v.videoWidth || !v.videoHeight || !isFinite(v.duration) || v.duration <= 0) fail('영상 크기를 알 수 없음');
   // 영상을 새 주소로 다시 연다. 웹킷 시험 엔진에서는 영상을 연 지 20초쯤 지나면 파일을 더 읽지 못해
   // 장면 알림이 끊기고 그림이 예전 장면에 머물렀다(12-23 시험). 같은 파일로 주소를 새로 만들면 되살아난다.
@@ -34,7 +57,7 @@ export async function openVideo(file) {
     await Promise.race([loaded, sleep(5000)]);
     URL.revokeObjectURL(old);
   }
-  return { video: v, file, reopen, get url() { return url; }, dispose() { v.pause(); v.removeAttribute('src'); v.load(); v.remove(); URL.revokeObjectURL(url); } };
+  return { video: v, file, reopen, openInfo, get url() { return url; }, dispose() { v.pause(); v.removeAttribute('src'); v.load(); v.remove(); URL.revokeObjectURL(url); } };
 }
 
 // 한 시각으로 옮겨 가고, 다 옮겼다는 알림(seeked)을 기다린다. 제때 안 오면 false.
@@ -77,7 +100,7 @@ async function watchFrames(v, rate, want) {
       v.requestVideoFrameCallback(cb);
     };
     v.requestVideoFrameCallback(cb);
-    v.play().catch(finish);
+    v.play().catch((e) => { seen.playErr = e.name; finish(); });
     setTimeout(finish, 4000);
   });
   v.pause();
@@ -132,7 +155,7 @@ async function twiceAsFine(v, fps, phase) {
 export async function probeTiming(v) {
   if (!('requestVideoFrameCallback' in v)) throw new Error('이 브라우저는 장면 시각을 알려 주지 않음');
   const seen = await watchFrames(v, 0.5, 20);
-  if (seen.length < 3) throw new Error('장면 시각을 읽지 못함');
+  if (seen.length < 3) throw new Error('장면 시각을 읽지 못함(장면 알림 ' + seen.length + '개 · 재생 ' + (seen.playErr ? '막힘 ' + seen.playErr : '됨') + ')');
   const est = rateOf(seen);
   if (est == null) throw new Error('초당 장면 수를 계산하지 못함');
   let fps = snapFps(est);
