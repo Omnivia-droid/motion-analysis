@@ -51,7 +51,11 @@
   .err-why:empty { display:none; }
   .tips { margin:0; padding-left:20px; color:var(--sub); font-size:15px; line-height:1.7; }
   .tips b { color:var(--text); font-weight:700; }
-  #file { position:absolute; width:1px; height:1px; opacity:0; pointer-events:none; }
+  /* 고르는 칸을 버튼 위에 투명하게 덮는다 → 손가락이 고르는 칸을 직접 누른다(코드로 대신 눌러 주는 방식은 앱 안 브라우저에서 안 열릴 때가 있다) */
+  .pickbtn { position:relative; display:inline-flex; }
+  #file { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; font-size:16px; }
+  .pickbtn:hover .btn.primary { filter:brightness(1.08); }
+  .ver { margin:0; color:var(--sub); font-size:12px; }
 
   /* 선수 짚기 */
   .pick-wrap { display:grid; gap:var(--s3); }
@@ -175,11 +179,11 @@
   <section class="screen start">
     <div class="drop">
       <h2>분석할 영상을 올려 주세요</h2>
-      <input type="file" id="file" accept="video/*" tabindex="-1">
-      <button class="btn primary" id="btnUpload">영상 고르기</button>
+      <span class="pickbtn"><button class="btn primary" id="btnUpload">영상 고르기</button><input type="file" id="file" accept="video/*" tabindex="-1" aria-hidden="true"></span>
       <p class="note">영상은 이 기기 안에서만 분석해요. 다른 곳으로 보내지 않아요.</p>
       <p class="err" id="startErr" role="alert"></p>
       <p class="err-why" id="startWhy"></p>
+      <p class="ver" id="ver">화면 판 12-24 ③</p>
     </div>
     <div class="panel">
       <h2>이렇게 찍으면 더 정확해요</h2>
@@ -304,6 +308,31 @@
 </div>
 </div>
 
+<script>
+// 화면 코드가 아예 안 돌거나 예상 못 한 오류가 나도 조용히 멈추지 않게, 처음 화면에 이유를 적는다(옛 브라우저에서도 돌게 옛 문법으로 쓴다)
+(function () {
+  var V = '12-24 ③';
+  window.LFC_HTML = V;
+  function say(t) {
+    var e = document.getElementById('startWhy');
+    if (e && !e.textContent) e.textContent = '알려 줄 정보: ' + t + ' · 화면 판 ' + V;
+  }
+  window.LFC_SAY = say;
+  window.addEventListener('error', function (e) {
+    var src = e.target && e.target !== window && (e.target.src || e.target.href);
+    if (src) say('파일을 못 읽음(' + String(src).split('/').pop() + ')');
+    else say('화면 오류 · ' + (e.message || '?') + ' · ' + String(e.filename || '').split('/').pop() + ':' + (e.lineno || '?'));
+  }, true);
+  window.addEventListener('unhandledrejection', function (e) {
+    var r = e.reason; say('화면 오류 · ' + (r && r.message ? r.message : String(r)));
+  });
+  window.addEventListener('load', function () {
+    setTimeout(function () {
+      if (!window.LFC) say('화면 코드가 준비되지 않음 · ' + navigator.userAgent.replace(/Mozilla\/5\.0 /, '').slice(0, 110));
+    }, 5000);
+  });
+})();
+</script>
 <script type="module" src="js/app.js"></script>
 </body>
 </html>

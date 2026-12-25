@@ -93,7 +93,12 @@ function screen(v) {
   if (v !== 'view') { stop(); $('meta').textContent = ''; }
 }
 // why: 어느 단계에서 왜 막혔는지. 화면 사진 한 장으로 원인을 가릴 수 있게 오류 글 아래에 작게 적는다(영상 그림·파일 이름은 넣지 않는다).
-function startError(msg, why) { $('startErr').textContent = msg; $('startWhy').textContent = why ? '알려 줄 정보: ' + why : ''; screen('start'); }
+const VER = '12-24 ③';   // index.html의 「화면 판」과 같아야 한다. 다르면 폰에 옛 파일이 섞여 남은 것
+const verNote = () => (window.LFC_HTML === VER ? '화면 판 ' + VER : '화면 판 ' + (window.LFC_HTML || '옛 판') + ' / 코드 판 ' + VER);
+if ($('ver')) $('ver').textContent = verNote();
+// 옛 화면 파일이 폰에 남아 「알려 줄 정보」 칸이 없을 때는 오류 글 뒤에 이어 적는다
+function setWhy(t) { const el = $('startWhy'); if (el) el.textContent = t; else if (t) $('startErr').textContent += ' (' + t + ')'; }
+function startError(msg, why) { $('startErr').textContent = msg; setWhy(why ? '알려 줄 정보: ' + why + ' · ' + verNote() : ''); screen('start'); }
 function deviceBrief() {
   const u = navigator.userAgent;
   const dev = /iPhone/.test(u) ? '아이폰' : /iPad/.test(u) ? '아이패드' : /Android/.test(u) ? '안드로이드' : /Macintosh/.test(u) ? '맥' : /Windows/.test(u) ? '윈도우' : '기타';
@@ -103,8 +108,19 @@ function deviceBrief() {
 }
 
 // ── ① 영상 고르기 ──
-$('btnUpload').onclick = () => $('file').click();
-$('file').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) loadFile(f); };
+$('btnUpload').onclick = () => $('file').click();   // 자판으로 누를 때만 온다(손가락·마우스는 버튼 위에 덮인 고르는 칸을 직접 누른다)
+// 같은 영상을 다시 골라도 알림이 오게, 고르는 창을 열기 직전에 비운다.
+// 고른 직후에 비우면 아이폰이 사진첩에서 꺼내 둔 임시 파일을 지워 영상을 못 읽을 수 있다(추정) → 고른 뒤에는 그대로 둔다.
+$('file').onclick = (e) => { e.target.value = ''; };
+$('file').onchange = (e) => {
+  const f = e.target.files[0];
+  if (!f) return;
+  loadFile(f).catch((err) => {
+    console.warn('영상 받기 실패:', err);
+    try { if (st.vid) { st.vid.dispose(); st.vid = null; } } catch (e2) { /* 그대로 둔다 */ }
+    startError(OPEN_ERR, '예상 못 한 오류 · ' + (err && err.message ? err.message : err) + ' · ' + deviceBrief());
+  });
+};
 $('btnOther').onclick = reset;
 $('btnStop').onclick = () => { st.aborting = true; worker.postMessage({ type: 'abort' }); };
 
@@ -115,7 +131,7 @@ function reset() {
   Object.assign(st, { fileKey: null, restored: false, vid: null, timing: null, seeker: null, n: 0, box: null, kp: null, sc: null, lostFlags: null, lost: 0, wins: null, series: null, frame: 0, aborting: false, stats: { frameMs: [], wallMs: 0, ms3: [] }, use3d: false, w3: null, v3: null, has3: null, win3: null, done3: 0 });
   set3d(false);
   $('loaded').hidden = true; $('saveMsg').textContent = '';
-  $('startErr').textContent = ''; $('startWhy').textContent = '';
+  $('startErr').textContent = ''; setWhy('');
   screen('start');
 }
 
@@ -148,7 +164,7 @@ async function loadFile(file) {
     }
   } catch (err) {
     console.warn('영상 열기 실패:', err.message);
-    const facts = st.vid ? ` · ${st.vw}×${st.vh} · 길이 ${(+st.dur).toFixed(1)}초 · ${st.vid.openInfo.how}` : '';
+    const facts = st.vid ? ` · ${st.vw}×${st.vh} · 길이 ${(+st.dur).toFixed(1)}초 · ${st.vid.openInfo ? st.vid.openInfo.how : '여는 코드가 옛 판'}` : '';
     const kind = (file.type || '종류 모름') + ' ' + (file.size / 1048576).toFixed(1) + 'MB';
     const why = `${stage}에서 멈춤 · ${err.message}${facts} · ${((performance.now() - t0) / 1000).toFixed(1)}초 걸림 · ${kind} · ${deviceBrief()}`;
     if (st.vid) { st.vid.dispose(); st.vid = null; }
